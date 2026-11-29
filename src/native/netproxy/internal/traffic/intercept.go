@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -119,6 +120,26 @@ func (c *initialTLSRead) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// postHandshakeCloseWindow 覆盖 OkHttp CertificatePinner 等应用层钉扎：它们在握手完成后才校验证书，
+// 拒绝时只关闭连接而不发送 TLS 警报。窗口外的空闲关闭（如预连接回收）不视为拒绝。
+const postHandshakeCloseWindow = 3 * time.Second
+
+func connectionClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}
+
+// upstreamRejected 只识别确定性的上游拒绝：证书无法验证（私有 CA、主机名不符）或服务器以警报拒绝握手
+// （如要求客户端证书）。超时、重置与 DNS 错误可能是瞬时故障，不得据此永久跳过解密。
+func upstreamRejected(err error) bool {
+	var verification *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var peerError *net.OpError
+	return errors.As(err, &verification) || errors.As(err, &unknownAuthority) || errors.As(err, &hostname) ||
+		errors.As(err, &invalid) || errors.As(err, &peerError) && peerError.Op == "remote error"
+}
+
 func tlsHandshakeReason(err error, upstream bool) string {
 	var netErr net.Error
 	timeout := errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) && netErr.Timeout()
@@ -131,7 +152,7 @@ func tlsHandshakeReason(err error, upstream bool) string {
 	if timeout {
 		return "client_handshake_timeout"
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+	if connectionClosed(err) {
 		return "client_handshake_closed"
 	}
 	return "client_handshake_failed"
@@ -166,6 +187,13 @@ func (s *session) intercept(client *bufferedStream, upstream net.Conn, metadata 
 	}
 	if originErr != nil {
 		metadata.upstreamFailure = tlsHandshakeReason(originErr, true)
+		if upstreamRejected(originErr) {
+			// 上游连接已被本次握手消耗，无法改为透传；记住后下一次连接直接透传，避免应用永久失败。
+			metadata.upstreamFailure = "upstream_tls_rejected"
+			if s.ctx.Err() == nil && policy.ctx.Err() == nil {
+				s.controller.rememberPinned(host, metadata.sourceApp, metadata.upstreamFailure)
+			}
+		}
 		if len(offered) != 0 && !slices.Contains(offered, "http/1.1") {
 			s.recordHandshakeFailure(metadata, host, policy, now, metadata.upstreamFailure)
 			return true
@@ -203,8 +231,13 @@ func (s *session) intercept(client *bufferedStream, upstream net.Conn, metadata 
 	}
 	var downstreamConn net.Conn = secure
 	if originErr == nil && peer.certificateFlight {
+		handshakeDone := time.Now()
 		downstreamConn = &initialTLSRead{Conn: secure, rejected: func(err error) {
-			if reason := remoteCertificateReason(err); reason != "" {
+			reason := remoteCertificateReason(err)
+			if reason == "" && connectionClosed(err) && time.Since(handshakeDone) < postHandshakeCloseWindow {
+				reason = "client_closed_after_handshake"
+			}
+			if reason != "" {
 				s.recordHandshakeFailure(metadata, host, policy, now, reason)
 			}
 		}}
@@ -223,7 +256,7 @@ func (s *session) recordHandshakeFailure(metadata flow, host string, policy *mit
 	}
 	entry := metadata.entry(now, "TLS", host)
 	entry.TLS, entry.PassthroughReason, entry.DurationMS = "handshake_failed", reason, time.Since(now).Milliseconds()
-	if reason == "certificate_rejected" || reason == "client_ca_untrusted" {
+	if reason == "certificate_rejected" || reason == "client_ca_untrusted" || reason == "client_closed_after_handshake" {
 		entry.CAStores = observeCAStores(metadata.sourceApp, policy.ca.public)
 		if s.controller.rememberPinned(host, metadata.sourceApp, reason) {
 			entry.TLS = "pinned_skipped"

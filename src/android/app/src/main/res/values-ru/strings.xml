@@ -76,6 +76,8 @@
     <string name="traffic_client_handshake_failed">Ошибка рукопожатия TLS с клиентом</string>
     <string name="traffic_upstream_handshake_timeout">Истекло время ожидания рукопожатия TLS с сервером</string>
     <string name="traffic_upstream_handshake_failed">Ошибка рукопожатия TLS с сервером</string>
+    <string name="traffic_client_closed_after_handshake">Клиент закрыл соединение сразу после рукопожатия TLS (закрепление в приложении)</string>
+    <string name="traffic_upstream_tls_rejected">Сертификат сервера не проверен или рукопожатие отклонено</string>
     <string name="traffic_rewrite_result">Результат подмены</string>
     <string name="traffic_metadata_only">Для этой записи доступны только метаданные соединения.</string>
     <string name="traffic_full_url">Полный URL</string>

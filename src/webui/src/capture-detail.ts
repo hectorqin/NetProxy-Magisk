@@ -90,6 +90,8 @@ const passthroughReasons: Record<string, string> = {
   client_handshake_closed: '客户端在 TLS 握手期间关闭连接',
   client_handshake_timeout: '客户端 TLS 握手超时', client_handshake_failed: '客户端 TLS 握手失败',
   upstream_handshake_timeout: '上游 TLS 握手超时', upstream_handshake_failed: '上游 TLS 握手失败',
+  client_closed_after_handshake: '客户端在握手完成后立即关闭（应用层证书钉扎）',
+  upstream_tls_rejected: '上游证书无法验证或拒绝握手',
   host_not_selected: '主机未选中解密', decryption_disabled: 'HTTPS 解密已关闭',
   decryption_unavailable: 'HTTPS 解密不可用', non_tls: '非 TLS 流量',
   sniff_timeout: '协议识别超时', unsupported_alpn: '不支持的 TLS 应用协议',
@@ -252,7 +254,7 @@ export function renderCaptureDetail(data: CaptureDetail): HTMLElement {
   line(overview, '匹配的出站', data.outbound)
   if (data.passthrough_reason) {
     line(overview, '连接原因', passthroughReasons[data.passthrough_reason] ?? data.passthrough_reason)
-    if (['certificate_rejected', 'certificate_bypassed', 'client_ca_untrusted'].includes(data.passthrough_reason)) {
+    if (['certificate_rejected', 'certificate_bypassed', 'client_ca_untrusted', 'client_closed_after_handshake'].includes(data.passthrough_reason)) {
       if (data.ca_stores) {
         line(overview, 'Android 用户证书库中的 CA', caStoreLabels[data.ca_stores.user] ?? caStoreLabels.unknown)
         line(overview, '系统证书库中的 CA（init 命名空间）', caStoreLabels[data.ca_stores.system] ?? caStoreLabels.unknown)

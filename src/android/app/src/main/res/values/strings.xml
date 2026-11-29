@@ -76,6 +76,8 @@
     <string name="traffic_client_handshake_failed">Client TLS handshake failed</string>
     <string name="traffic_upstream_handshake_timeout">Upstream TLS handshake timed out</string>
     <string name="traffic_upstream_handshake_failed">Upstream TLS handshake failed</string>
+    <string name="traffic_client_closed_after_handshake">Client closed right after the TLS handshake (app pinning)</string>
+    <string name="traffic_upstream_tls_rejected">Server certificate unverifiable or handshake rejected</string>
     <string name="traffic_rewrite_result">Rewrite result</string>
     <string name="traffic_metadata_only">Only connection metadata is available for this record.</string>
     <string name="traffic_full_url">Full URL</string>

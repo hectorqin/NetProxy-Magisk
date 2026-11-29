@@ -251,7 +251,7 @@ internal fun TrafficInspectorScreen(id: String, viewModel: TrafficViewModel) {
                                     record.sequence?.let { InspectRow(stringResource(R.string.traffic_connection_sequence), it.toString()) }
                                     record.passthroughReason?.let {
                                         InspectRow(stringResource(R.string.traffic_connection_reason), passthroughLabel(it))
-                                        if (it == "certificate_rejected" || it == "client_ca_untrusted" || it == "certificate_bypassed") {
+                                        if (it == "certificate_rejected" || it == "client_ca_untrusted" || it == "client_closed_after_handshake" || it == "certificate_bypassed") {
                                             record.caStores?.let { stores ->
                                                 InspectRow(stringResource(R.string.traffic_ca_user_store), caStoreLabel(stores.user))
                                                 InspectRow(stringResource(R.string.traffic_ca_system_store), caStoreLabel(stores.system))

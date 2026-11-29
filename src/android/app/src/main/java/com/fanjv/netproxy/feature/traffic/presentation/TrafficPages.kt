@@ -585,6 +585,8 @@ internal fun passthroughLabel(reason: String): String = when (reason) {
     "client_handshake_failed" -> stringResource(R.string.traffic_client_handshake_failed)
     "upstream_handshake_timeout" -> stringResource(R.string.traffic_upstream_handshake_timeout)
     "upstream_handshake_failed" -> stringResource(R.string.traffic_upstream_handshake_failed)
+    "client_closed_after_handshake" -> stringResource(R.string.traffic_client_closed_after_handshake)
+    "upstream_tls_rejected" -> stringResource(R.string.traffic_upstream_tls_rejected)
     "excluded_host" -> stringResource(R.string.traffic_skip_excluded)
     "host_not_selected" -> stringResource(R.string.traffic_skip_unselected)
     "decryption_disabled" -> stringResource(R.string.traffic_skip_disabled)
