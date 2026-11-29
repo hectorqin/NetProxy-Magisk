@@ -50,7 +50,7 @@ func projectIPv4Only(document map[string]jsontext.Value) error {
 	if err != nil {
 		return err
 	}
-	lastDNS := -1
+	lastDNS, firstSniff := -1, -1
 	firstDirect := false
 	for i, rule := range rules {
 		var action struct {
@@ -66,13 +66,25 @@ func projectIPv4Only(document map[string]jsontext.Value) error {
 		if action.Action == "hijack-dns" {
 			lastDNS = i
 		}
+		if action.Action == "sniff" && firstSniff < 0 {
+			firstSniff = i
+		}
 	}
-	reject := map[string]any{"inbound": inbound.Tag, "ip_version": 6, "action": "reject", "no_drop": true}
+	// TCP pre-match 遇到 sniff 即停止。拒绝规则若位于 sniff 之后，auto_redirect 会先完成本地握手再关闭连接，
+	// 应用看到「已连接后断开」会反复重试（微信零钱一直加载），而不是收到 RST 后立即回退 IPv4。
+	// 因此放在首个 sniff 之前，并排除 53 端口，保证 IPv6 DNS 仍由后续 hijack-dns 接管。
+	reject := map[string]any{
+		"type": "logical", "mode": "and", "action": "reject", "no_drop": true,
+		"rules": []map[string]any{{"inbound": inbound.Tag, "ip_version": 6}, {"port": 53, "invert": true}},
+	}
 	rejectRule, err := json.Marshal(reject, json.Deterministic(true))
 	if err != nil {
 		return err
 	}
 	ruleIndex := lastDNS + 1
+	if firstSniff >= 0 && firstSniff < ruleIndex {
+		ruleIndex = firstSniff
+	}
 	if firstDirect && ruleIndex == 0 {
 		ruleIndex = 1
 	}
