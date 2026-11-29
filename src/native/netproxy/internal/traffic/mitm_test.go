@@ -29,7 +29,7 @@ func TestHTTPSRewriteAndNextConnectionBypass(t *testing.T) {
 	}
 }
 
-func TestTLSExclusionAndUpstreamFailureDoNotPin(t *testing.T) {
+func TestTLSExclusionAndUpstreamRejectionBypassesNextConnection(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "upstream")
 	}))
@@ -78,11 +78,78 @@ func TestTLSExclusionAndUpstreamFailureDoNotPin(t *testing.T) {
 		t.Fatal("invalid debug CA")
 	}
 	get(roots, http.StatusBadGateway)
-	if entries := c.Entries(); len(entries) != 2 || entries[0].PassthroughReason != "upstream_handshake_failed" {
-		t.Fatalf("expected upstream TLS failure reason, got %+v", entries)
+	if entries := c.Entries(); len(entries) != 2 || entries[0].PassthroughReason != "upstream_tls_rejected" {
+		t.Fatalf("expected upstream TLS rejection reason, got %+v", entries)
 	}
-	if pinned, err := c.PinnedBypasses(); err != nil || len(pinned) != 0 {
-		t.Fatalf("upstream verification failure pinned client: %+v, %v", pinned, err)
+	pinned, err := c.PinnedBypasses()
+	if err != nil || len(pinned) != 1 || pinned[0].Reason != "upstream_tls_rejected" || pinned[0].Package != "com.example.capture" {
+		t.Fatalf("unverifiable upstream was not remembered: %+v, %v", pinned, err)
+	}
+	// 下一次连接原样透传，客户端直接看到源站证书。
+	get(origin.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, http.StatusOK)
+	if entries := c.Entries(); len(entries) != 3 || entries[0].PassthroughReason != "certificate_bypassed" {
+		t.Fatalf("expected next connection to pass through, got %+v", entries)
+	}
+}
+
+func TestClientCloseAfterCompletedHandshakeBypassesNextConnection(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "upstream")
+	}))
+	defer origin.Close()
+	layout := paths.New(t.TempDir())
+	c := New(layout)
+	c.upstreamRoots = origin.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if _, err := c.SetMITMPolicy(MITMPolicy{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	public, err := c.Certificate(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(public.PEM)) {
+		t.Fatal("invalid debug CA")
+	}
+	uid := uint32(10123)
+	dial := bridgeFixtureFor(layout, &Exit{UID: &uid, Package: "com.example.pinning"})
+	raw, err := dial(t.Context(), "tcp", origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟应用层钉扎：握手成功后校验失败，只发送 close_notify 而不发送任何请求。
+	client := tls.Client(raw, &tls.Config{ServerName: "127.0.0.1", RootCAs: roots, NextProtos: []string{"http/1.1"}})
+	if err := client.HandshakeContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	var pinned []PinnedBypass
+	for time.Now().Before(deadline) {
+		if pinned, err = c.PinnedBypasses(); err == nil && len(pinned) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(pinned) != 1 || pinned[0].Reason != "client_closed_after_handshake" || pinned[0].Package != "com.example.pinning" {
+		t.Fatalf("post-handshake close was not remembered: %+v, %v", pinned, err)
+	}
+	transport := &http.Transport{
+		DialContext:     dial,
+		TLSClientConfig: origin.Client().Transport.(*http.Transport).TLSClientConfig,
+	}
+	defer transport.CloseIdleConnections()
+	response, err := (&http.Client{Transport: transport, Timeout: 5 * time.Second}).Get(origin.URL)
+	if err != nil {
+		t.Fatalf("next connection was not passed through: %v", err)
+	}
+	_ = response.Body.Close()
+	if entries := c.Entries(); entries[0].PassthroughReason != "certificate_bypassed" {
+		t.Fatalf("expected bypass record, got %+v", entries[0])
 	}
 }
 
@@ -163,11 +230,31 @@ func TestTLSHandshakeFailureClassification(t *testing.T) {
 		{context.DeadlineExceeded, true, "upstream_handshake_timeout"},
 		{&net.DNSError{Err: "fixture", Name: "example.invalid"}, true, "upstream_handshake_failed"},
 	} {
+		if tc.upstream && upstreamRejected(tc.err) {
+			t.Errorf("%v must not permanently bypass decryption", tc.err)
+		}
 		if remoteCertificateReason(tc.err) != "" {
 			t.Errorf("%v incorrectly counted as a remote certificate alert", tc.err)
 		}
 		if got := tlsHandshakeReason(tc.err, tc.upstream); got != tc.reason {
 			t.Errorf("reason for %v: got %q, want %q", tc.err, got, tc.reason)
+		}
+	}
+}
+
+func TestUpstreamRejectionClassification(t *testing.T) {
+	for _, err := range []error{
+		&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}},
+		x509.HostnameError{Host: "example.test"},
+		&net.OpError{Op: "remote error", Err: tls.AlertError(116)},
+	} {
+		if !upstreamRejected(err) {
+			t.Errorf("%v should be treated as a deterministic upstream rejection", err)
+		}
+	}
+	for _, err := range []error{io.EOF, &net.OpError{Op: "read", Err: syscall.ECONNRESET}, os.ErrDeadlineExceeded} {
+		if upstreamRejected(err) {
+			t.Errorf("%v is transient and must not bypass decryption", err)
 		}
 	}
 }

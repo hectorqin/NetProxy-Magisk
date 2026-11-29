@@ -142,12 +142,57 @@ func TestIPv4OnlyRuntimeKeepsUserDNSAndRouteOnDisk(t *testing.T) {
 	}
 	if route.Capture != "/capture.sock" || len(route.Rules) != 4 || string(route.Rules[0]["clash_mode"]) != `"Direct"` ||
 		string(route.Rules[0]["action"]) != `"route"` || string(route.Rules[1]["action"]) != `"hijack-dns"` ||
-		string(route.Rules[2]["inbound"]) != `"netproxy-in"` || string(route.Rules[2]["ip_version"]) != "6" ||
-		string(route.Rules[2]["no_drop"]) != "true" || string(route.Rules[3]["outbound"]) != `"proxy"` {
+		!isIPv6Reject(route.Rules[2]) || string(route.Rules[3]["outbound"]) != `"proxy"` {
 		t.Fatalf("unexpected route: %s", raw)
 	}
 	if saved, err := os.ReadFile(source); err != nil || string(saved) != original {
 		t.Fatal("saved sing-box preferences changed", err)
+	}
+}
+
+func isIPv6Reject(rule map[string]jsontext.Value) bool {
+	var sub []struct {
+		Inbound   string `json:"inbound"`
+		IPVersion int    `json:"ip_version"`
+		Port      int    `json:"port"`
+		Invert    bool   `json:"invert"`
+	}
+	if json.Unmarshal(rule["rules"], &sub) != nil || len(sub) != 2 {
+		return false
+	}
+	return string(rule["type"]) == `"logical"` && string(rule["mode"]) == `"and"` && string(rule["action"]) == `"reject"` &&
+		string(rule["no_drop"]) == "true" && sub[0].Inbound == "netproxy-in" && sub[0].IPVersion == 6 &&
+		sub[1].Port == 53 && sub[1].Invert
+}
+
+// IPv6 拒绝必须位于首个 sniff 之前，TCP pre-match 才能在 SYN 阶段直接 RST。
+func TestIPv6RejectPrecedesSniffForPreMatch(t *testing.T) {
+	dir := t.TempDir()
+	source := paths.SingBoxConfig(dir)
+	const original = `{"route":{"rules":[{"clash_mode":"Direct","action":"route","outbound":"direct"},{"port":443,"outbound":"direct"},{"action":"sniff"},{"port":53,"action":"hijack-dns"},{"outbound":"proxy"}]}}`
+	if err := os.WriteFile(source, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "runtime", "config.json")
+	if err := writeEffectiveConfig(t.Context(), dir, dest, nil, nil, "", true, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projected struct {
+		Route struct {
+			Rules []map[string]jsontext.Value `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(raw, &projected); err != nil {
+		t.Fatal(err)
+	}
+	rules := projected.Route.Rules
+	if len(rules) != 6 || string(rules[1]["port"]) != "443" || !isIPv6Reject(rules[2]) ||
+		string(rules[3]["action"]) != `"sniff"` || string(rules[4]["action"]) != `"hijack-dns"` {
+		t.Fatalf("IPv6 reject must sit after user pre-match rules and before sniff: %s", raw)
 	}
 }
 

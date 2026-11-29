@@ -76,6 +76,8 @@
     <string name="traffic_client_handshake_failed">Falha na negociação TLS com o cliente</string>
     <string name="traffic_upstream_handshake_timeout">Tempo limite da negociação TLS com o servidor de origem</string>
     <string name="traffic_upstream_handshake_failed">Falha na negociação TLS com o servidor de origem</string>
+    <string name="traffic_client_closed_after_handshake">O cliente fechou logo após a negociação TLS (fixação no app)</string>
+    <string name="traffic_upstream_tls_rejected">Certificado do servidor não verificável ou negociação recusada</string>
     <string name="traffic_rewrite_result">Resultado da reescrita</string>
     <string name="traffic_metadata_only">Apenas os metadados da conexão estão disponíveis para este registro.</string>
     <string name="traffic_full_url">URL completa</string>

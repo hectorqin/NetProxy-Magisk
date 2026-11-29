@@ -76,6 +76,8 @@
     <string name="traffic_client_handshake_failed">客户端 TLS 握手失败</string>
     <string name="traffic_upstream_handshake_timeout">上游 TLS 握手超时</string>
     <string name="traffic_upstream_handshake_failed">上游 TLS 握手失败</string>
+    <string name="traffic_client_closed_after_handshake">客户端在握手完成后立即关闭（应用层证书钉扎）</string>
+    <string name="traffic_upstream_tls_rejected">上游证书无法验证或拒绝握手</string>
     <string name="traffic_rewrite_result">重写结果</string>
     <string name="traffic_metadata_only">此记录只有连接元数据。</string>
     <string name="traffic_full_url">完整 URL</string>

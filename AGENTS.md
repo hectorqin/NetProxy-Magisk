@@ -35,7 +35,7 @@
 - 默认 Proxy 无代理节点时使用 block，不能静默直连。自动测速组仅由原生配置定义。
 - eBPF 与 TUN 都是 sing-box 的入站实现，不是独立代理核心。服务、模式和节点切换文案继续使用“服务”或“sing-box”，不要泛化为“eBPF 服务”或“TUN 服务”。
 - `config/inbound/inbound.json` 是 backend、独立 Root 策略、共用 IPv6 与嗅探目标覆盖开关、共用 app 策略与两套原生入站参数的唯一事实源，不在 module.json 或客户端偏好中双写。外层固定为 `backend/root_policy/ipv6/sniff_destination/app/ebpf/tun`，两个原生对象的 type 匹配分区、tag 均固定为 `netproxy-in`；主配置不得重复定义受管 eBPF/TUN 或占用该标签。
-- `ipv6` 是跨后端的运行时兼容开关，旧配置缺省为 true；关闭只在生效配置中限制核心 DNS 和拒绝受管入站 IPv6，不覆盖保存的 TUN/eBPF 原生参数、DNS 或路由，也不关闭系统 IPv6。
+- `ipv6` 是跨后端的运行时兼容开关，旧配置缺省为 true；关闭只在生效配置中限制核心 DNS 和拒绝受管入站 IPv6，不覆盖保存的 TUN/eBPF 原生参数、DNS 或路由，也不关闭系统 IPv6。IPv6 拒绝规则必须位于首个 sniff 之前并排除 53 端口：TCP pre-match 遇到 sniff 即停止，放在其后时 auto_redirect 会先完成本地握手再断开，应用不回退 IPv4 而反复重试（微信零钱一直加载）。
 - `root_policy=default/include/exclude` 独立于 app 开关与名单模式，只投影本机 UID 0，不改原生模板；default 不干预，include 覆盖 UID 0 的原生 UID 排除，exclude 排除 UID 0。空 include 原生表示不限 UID，不得为接管 Root 将其收窄为只含 0；空应用白名单仍可仅接管 Root。原生 include_android_user 通过内核生成排除范围，不能当成 UID include；接管 Root 时该用户范围必须包含用户 0，否则报冲突，不扩大用户范围。仅 eBPF shared 时不应用 Root 策略，也不因该字段变化重载。管理器通用选择即时保存，先提交已确认原生草稿；完整 JSON 编辑入口位于右上角菜单，不在应用列表伪造 Root 条目。
 - 唯一核心运行时配置为 `runtime/config.json`，追加当前选择的一个受管入站。切换不转换或清空另一套参数，失败不自动改用另一后端。
 - 分应用策略持久化严格的 `<user-id>:<package>` 引用，Android 每个用户独立展示；Go 通过 Android package service 查询 UID，运行时生成 `include_uid` / `exclude_uid`。

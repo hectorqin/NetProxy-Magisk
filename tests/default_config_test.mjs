@@ -61,7 +61,7 @@ test('默认配置只提供 Proxy 和 Auto 策略组，并保留模式与 DNS �
     }
   }
   matchLocalResponses(expected.dns.rules)
-  expected.dns.rules.splice(2, 0, { action: 'evaluate', server: 'dns-proxy' })
+  expected.dns.rules.splice(2, 0, { action: 'evaluate', server: 'dns-proxy', timeout: '2s' })
   expected.route.rules.push({ clash_mode: 'Rule', action: 'route', outbound: expected.route.final })
   const directIndex = expected.route.rules.findIndex(rule => rule.clash_mode === 'Direct')
   expected.route.rules.unshift(...expected.route.rules.splice(directIndex, 1))
