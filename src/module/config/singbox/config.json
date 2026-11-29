@@ -106,7 +106,7 @@
     "rules": [
       { "clash_mode": "Proxy", "action": "route", "server": "dns-proxy" },
       { "clash_mode": "Direct", "action": "route", "server": "dns-direct" },
-      { "action": "evaluate", "server": "dns-proxy" },
+      { "action": "evaluate", "server": "dns-proxy", "timeout": "2s" },
       {
         "match_response": true,
         "rule_set": [
