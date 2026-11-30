@@ -167,32 +167,58 @@ func isIPv6Reject(rule map[string]jsontext.Value) bool {
 
 // IPv6 拒绝必须位于首个 sniff 之前，TCP pre-match 才能在 SYN 阶段直接 RST。
 func TestIPv6RejectPrecedesSniffForPreMatch(t *testing.T) {
-	dir := t.TempDir()
-	source := paths.SingBoxConfig(dir)
-	const original = `{"route":{"rules":[{"clash_mode":"Direct","action":"route","outbound":"direct"},{"port":443,"outbound":"direct"},{"action":"sniff"},{"port":53,"action":"hijack-dns"},{"outbound":"proxy"}]}}`
-	if err := os.WriteFile(source, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dest := filepath.Join(dir, "runtime", "config.json")
-	if err := writeEffectiveConfig(t.Context(), dir, dest, nil, nil, "", true, true, nil); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var projected struct {
-		Route struct {
-			Rules []map[string]jsontext.Value `json:"rules"`
-		} `json:"route"`
-	}
-	if err := json.Unmarshal(raw, &projected); err != nil {
-		t.Fatal(err)
-	}
-	rules := projected.Route.Rules
-	if len(rules) != 6 || string(rules[1]["port"]) != "443" || !isIPv6Reject(rules[2]) ||
-		string(rules[3]["action"]) != `"sniff"` || string(rules[4]["action"]) != `"hijack-dns"` {
-		t.Fatalf("IPv6 reject must sit after user pre-match rules and before sniff: %s", raw)
+	for _, tc := range []struct {
+		name        string
+		original    string
+		rejectIndex int
+		total       int
+	}{
+		{
+			name:        "with-hijack-dns",
+			original:    `{"route":{"rules":[{"clash_mode":"Direct","action":"route","outbound":"direct"},{"port":443,"outbound":"direct"},{"action":"sniff"},{"port":53,"action":"hijack-dns"},{"outbound":"proxy"}]}}`,
+			rejectIndex: 2,
+			total:       6,
+		},
+		{
+			name:        "without-hijack-dns",
+			original:    `{"route":{"rules":[{"clash_mode":"Direct","outbound":"direct"},{"port":443,"outbound":"direct"},{"action":"sniff"},{"outbound":"proxy"}]}}`,
+			rejectIndex: 2,
+			total:       5,
+		},
+		{
+			name:        "implicit-direct-without-sniff",
+			original:    `{"route":{"rules":[{"clash_mode":"Direct","outbound":"direct"},{"outbound":"proxy"}]}}`,
+			rejectIndex: 1,
+			total:       3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := paths.SingBoxConfig(dir)
+			if err := os.WriteFile(source, []byte(tc.original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(dir, "runtime", "config.json")
+			if err := writeEffectiveConfig(t.Context(), dir, dest, nil, nil, "", true, true, nil); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var projected struct {
+				Route struct {
+					Rules []map[string]jsontext.Value `json:"rules"`
+				} `json:"route"`
+			}
+			if err := json.Unmarshal(raw, &projected); err != nil {
+				t.Fatal(err)
+			}
+			rules := projected.Route.Rules
+			if len(rules) != tc.total || !isIPv6Reject(rules[tc.rejectIndex]) || string(rules[0]["clash_mode"]) != `"Direct"` {
+				t.Fatalf("unexpected IPv6 reject placement (want index %d of %d): %s", tc.rejectIndex, tc.total, raw)
+			}
+		})
 	}
 }
 

@@ -54,14 +54,15 @@ func projectIPv4Only(document map[string]jsontext.Value) error {
 	firstDirect := false
 	for i, rule := range rules {
 		var action struct {
-			Action string `json:"action"`
-			Mode   string `json:"clash_mode"`
+			Action   string `json:"action"`
+			Mode     string `json:"clash_mode"`
+			Outbound string `json:"outbound"`
 		}
 		if err := json.Unmarshal(rule, &action); err != nil {
 			return err
 		}
 		if i == 0 {
-			firstDirect = action.Mode == "Direct" && action.Action == "route"
+			firstDirect = action.Mode == "Direct" && (action.Action == "route" || (action.Action == "" && action.Outbound != ""))
 		}
 		if action.Action == "hijack-dns" {
 			lastDNS = i
@@ -82,7 +83,7 @@ func projectIPv4Only(document map[string]jsontext.Value) error {
 		return err
 	}
 	ruleIndex := lastDNS + 1
-	if firstSniff >= 0 && firstSniff < ruleIndex {
+	if firstSniff >= 0 {
 		ruleIndex = firstSniff
 	}
 	if firstDirect && ruleIndex == 0 {
