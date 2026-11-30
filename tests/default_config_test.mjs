@@ -54,14 +54,39 @@ test('默认配置只提供 Proxy 和 Auto 策略组，并保留模式与 DNS �
   }
   renameModes(expected.dns.rules)
   renameModes(expected.route.rules)
-  const matchLocalResponses = rules => {
-    for (const rule of rules) {
-      if (list(rule.rule_set).some(tag => ['proxy', 'direct', 'block'].includes(tag))) rule.match_response = true
-      if (rule.rules) matchLocalResponses(rule.rules)
-    }
-  }
-  matchLocalResponses(expected.dns.rules)
+  const directDnsIndex = expected.dns.rules.findIndex(rule => list(rule.rule_set).includes('direct'))
+  assert.ok(directDnsIndex >= 0)
+  expected.dns.rules.splice(directDnsIndex, 1,
+    { match_response: true, rule_set: ['direct'], action: 'route', server: 'dns-direct' },
+    { rule_set: ['geosite/apple-cn'], action: 'route', server: 'dns-direct' },
+  )
+  const proxyDnsRule = expected.dns.rules.find(rule => list(rule.rule_set).includes('proxy'))
+  assert.ok(proxyDnsRule)
+  proxyDnsRule.match_response = true
+  const adDnsIndex = expected.dns.rules.findIndex(rule => rule.action === 'reject')
+  assert.ok(adDnsIndex >= 0)
+  expected.dns.rules.splice(adDnsIndex, 1,
+    {
+      type: 'logical',
+      mode: 'and',
+      rules: [
+        { clash_mode: 'RuleAllowAds', invert: true },
+        { match_response: true, rule_set: ['block'] },
+      ],
+      action: 'reject',
+    },
+    {
+      type: 'logical',
+      mode: 'and',
+      rules: [
+        { clash_mode: 'RuleAllowAds', invert: true },
+        { rule_set: ['Ads_AWAvenue', 'geosite/category-ads-all'] },
+      ],
+      action: 'reject',
+    },
+  )
   expected.dns.rules.splice(2, 0, { action: 'evaluate', server: 'dns-proxy', timeout: '2s' })
+  expected.dns.timeout = '5s'
   expected.route.rules.push({ clash_mode: 'Rule', action: 'route', outbound: expected.route.final })
   const directIndex = expected.route.rules.findIndex(rule => rule.clash_mode === 'Direct')
   expected.route.rules.unshift(...expected.route.rules.splice(directIndex, 1))

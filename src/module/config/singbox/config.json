@@ -110,7 +110,13 @@
       {
         "match_response": true,
         "rule_set": [
-          "direct",
+          "direct"
+        ],
+        "action": "route",
+        "server": "dns-direct"
+      },
+      {
+        "rule_set": [
           "geosite/apple-cn"
         ],
         "action": "route",
@@ -129,7 +135,16 @@
         "mode": "and",
         "rules": [
           { "clash_mode": "RuleAllowAds", "invert": true },
-          { "match_response": true, "rule_set": ["block", "Ads_AWAvenue", "geosite/category-ads-all"] }
+          { "match_response": true, "rule_set": ["block"] }
+        ],
+        "action": "reject"
+      },
+      {
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          { "clash_mode": "RuleAllowAds", "invert": true },
+          { "rule_set": ["Ads_AWAvenue", "geosite/category-ads-all"] }
         ],
         "action": "reject"
       },
@@ -158,7 +173,8 @@
     ],
     "final": "dns-proxy",
     "optimistic": true,
-    "strategy": "prefer_ipv4"
+    "strategy": "prefer_ipv4",
+    "timeout": "5s"
   },
   "inbounds": [
     {
