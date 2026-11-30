@@ -39,22 +39,43 @@
  		sharedDataPlane:     sharedDataPlane,
 --- a/protocol/ebpf/ipv6.go
 +++ b/protocol/ebpf/ipv6.go
-@@ -2,6 +2,8 @@
+@@ -2,6 +2,13 @@
  
  package ebpf
  
-+import "net/netip"
++import (
++	"net/netip"
++
++	"github.com/sagernet/sing-box/experimental/clashmode"
++	"github.com/sagernet/sing/service"
++)
 +
  func (i *Inbound) cgroupIPv6Enabled() bool {
  	return i.localCgroupEnabled() && i.localIPv6 && i.redirectIPv6Prefix.IsValid()
  }
-@@ -13,3 +15,12 @@
+@@ -13,3 +20,28 @@
  func (i *Inbound) sharedRewriteIPv6Enabled() bool {
  	return i.sharedRewriteEnabled() && i.sharedIPv6 && i.redirectIPv6Prefix.IsValid()
  }
 +
-+func (i *Inbound) rejectsLocalIPv6(destination netip.Addr, local bool) bool {
-+	return i.rejectLocalIPv6 && local && destination.Unmap().Is6()
++func (i *Inbound) isDirectClashMode() bool {
++	if i.ctx == nil {
++		return false
++	}
++	if clashMode := service.PtrFromContext[clashmode.Manager](i.ctx); clashMode != nil {
++		return clashMode.Mode() == "Direct"
++	}
++	return false
++}
++
++func (i *Inbound) rejectsLocalIPv6(destination netip.Addr, port uint16, local bool) bool {
++	if !i.rejectLocalIPv6 || !local || !destination.Unmap().Is6() {
++		return false
++	}
++	if port == 53 && i.localDNSMode != dnsModeOff {
++		return false
++	}
++	return !i.isDirectClashMode()
 +}
 +
 +func localIPv6Policy(enabled bool, tag string, ipv6 *bool) (intercept, reject bool) {
@@ -63,17 +84,21 @@
 +}
 --- /dev/null
 +++ b/protocol/ebpf/netproxy_ipv6_test.go
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,81 @@
 +//go:build with_ebpf && (linux || android)
 +
 +package ebpf
 +
 +import (
++	"context"
 +	"net/netip"
 +	"slices"
 +	"testing"
 +
++	"github.com/sagernet/sing-box/experimental/clashmode"
++	"github.com/sagernet/sing-box/log"
 +	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/service"
 +)
 +
 +func TestNetProxyLocalIPv6Policy(t *testing.T) {
@@ -95,13 +120,35 @@
 +			if intercept != tt.intercept || reject != tt.reject {
 +				t.Fatalf("intercept=%v reject=%v", intercept, reject)
 +			}
-+			i := Inbound{rejectLocalIPv6: reject}
++			i := Inbound{rejectLocalIPv6: reject, localDNSMode: dnsModeRespectPolicy}
 +			v6 := netip.MustParseAddr("2001:db8::1")
-+			if i.rejectsLocalIPv6(v6, true) != tt.reject || i.rejectsLocalIPv6(v6, false) ||
-+				i.rejectsLocalIPv6(netip.MustParseAddr("::ffff:192.0.2.1"), true) {
++			if i.rejectsLocalIPv6(v6, 443, true) != tt.reject || i.rejectsLocalIPv6(v6, 443, false) ||
++				i.rejectsLocalIPv6(netip.MustParseAddr("::ffff:192.0.2.1"), 443, true) {
 +				t.Fatal("IPv6 rejection did not respect traffic scope or address family")
 +			}
++			if i.rejectsLocalIPv6(v6, 53, true) {
++				t.Fatal("IPv6 DNS port 53 must pass into hijack when local DNS interception is active")
++			}
++			i.localDNSMode = dnsModeOff
++			if i.rejectsLocalIPv6(v6, 53, true) != tt.reject {
++				t.Fatal("IPv6 port 53 must follow rejection policy when local DNS interception is off")
++			}
 +		})
++	}
++}
++
++func TestNetProxyLocalIPv6RespectsDirectClashMode(t *testing.T) {
++	ctx := context.Background()
++	modeManager := clashmode.NewManager(ctx, log.NewNOPFactory().NewLogger("test"), "Rule", []string{"Rule", "Direct"})
++	ctx = service.ContextWithPtr(ctx, modeManager)
++	i := Inbound{ctx: ctx, rejectLocalIPv6: true, localDNSMode: dnsModeOff}
++	v6 := netip.MustParseAddr("2001:db8::1")
++	if !i.rejectsLocalIPv6(v6, 443, true) {
++		t.Fatal("expected IPv6 rejection in Rule mode")
++	}
++	modeManager.SetMode("Direct")
++	if i.rejectsLocalIPv6(v6, 443, true) {
++		t.Fatal("Direct mode must bypass local IPv6 rejection")
 +	}
 +}
 +
@@ -125,7 +172,7 @@
  			_ = conn.Close()
  			return
  		}
-+		if i.rejectsLocalIPv6(original.Destination.Addr(), true) {
++		if i.rejectsLocalIPv6(original.Destination.Addr(), original.Destination.Port(), true) {
 +			N.CloseOnHandshakeFailure(conn, onClose, unix.ECONNREFUSED)
 +			return
 +		}
@@ -136,7 +183,7 @@
  		Destination: destination,
  	}
  	key, keyLoaded := udpSessionKeyFromContext(ctx)
-+	if keyLoaded && i.rejectsLocalIPv6(destination.Addr,
++	if keyLoaded && i.rejectsLocalIPv6(destination.Addr, destination.Port,
 +		key.Scope == udpSessionScopeLocalCgroup || key.Scope == udpSessionScopeLocalTC) {
 +		N.CloseOnHandshakeFailure(conn, onClose, unix.ECONNREFUSED)
 +		return
@@ -150,7 +197,7 @@
  		return
  	}
  	onClose = N.AppendClose(onClose, N.OnceClose(func(error) { returnHandle.Release() }))
-+	if i.rejectsLocalIPv6(destination.Addr(), assignment.Path == commonEBPF.TCPathDelivery) {
++	if i.rejectsLocalIPv6(destination.Addr(), destination.Port(), assignment.Path == commonEBPF.TCPathDelivery) {
 +		N.CloseOnHandshakeFailure(conn, onClose, unix.ECONNREFUSED)
 +		return
 +	}
@@ -159,7 +206,7 @@
  	metadata.Source = M.SocksaddrFromNetIP(source)
 --- /dev/null
 +++ b/protocol/ebpf/netproxy_ipv6_reject.go
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,223 @@
 +//go:build with_ebpf && (linux || android)
 +
 +package ebpf
@@ -173,6 +220,9 @@
 +	bpf "github.com/cilium/ebpf"
 +	"github.com/cilium/ebpf/asm"
 +	"github.com/cilium/ebpf/link"
++	"github.com/sagernet/sing-box/experimental/clashmode"
++	"github.com/sagernet/sing/common/observable"
++	"github.com/sagernet/sing/service"
 +	"golang.org/x/sys/unix"
 +)
 +
@@ -236,10 +286,34 @@
 +		}
 +	}
 +
++	bypass, err := bpf.NewMap(&bpf.MapSpec{
++		Type: bpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1,
++	})
++	if err != nil {
++		return err
++	}
++	started := false
++	defer func() {
++		if !started {
++			_ = bypass.Close()
++		}
++	}()
++	syncMode := func() error {
++		bypassed := uint32(0)
++		if i.isDirectClashMode() {
++			bypassed = 1
++		}
++		return bypass.Put(uint32(0), bypassed)
++	}
++	if err := syncMode(); err != nil {
++		return err
++	}
++
 +	defaultResult := int32(0)
 +	if defaultAction == commonEBPF.DecisionPass {
 +		defaultResult = 1
 +	}
++	allowDNSPort := i.localDNSMode != dnsModeOff
 +	attachments := []bpf.AttachType{bpf.AttachCGroupInet6Connect}
 +	if i.enableUDP {
 +		attachments = append(attachments, bpf.AttachCGroupUDP6Sendmsg)
@@ -247,7 +321,7 @@
 +	for _, attach := range attachments {
 +		program, err := bpf.NewProgram(&bpf.ProgramSpec{
 +			Name: "np_ipv6_reject", Type: bpf.CGroupSockAddr, AttachType: attach,
-+			License: "GPL", Instructions: rejectIPv6Instructions(policy.FD(), os.Getpid(), defaultResult, i.enableTCP, i.enableUDP),
++			License: "GPL", Instructions: rejectIPv6Instructions(policy.FD(), bypass.FD(), os.Getpid(), defaultResult, i.enableTCP, i.enableUDP, allowDNSPort),
 +		})
 +		if err != nil {
 +			return err
@@ -259,6 +333,26 @@
 +		}
 +		i.localIPv6RejectLinks = append(i.localIPv6RejectLinks, attached.Close)
 +	}
++	if i.ctx != nil {
++		if clashMode := service.PtrFromContext[clashmode.Manager](i.ctx); clashMode != nil {
++			subscriber := observable.NewSubscriber[struct{}](1)
++			clashMode.AddUpdateHook(subscriber)
++			subscription, done := subscriber.Subscription()
++			go func() {
++				for {
++					select {
++					case <-subscription:
++						_ = syncMode()
++					case <-done:
++						return
++					}
++				}
++			}()
++			i.localIPv6RejectLinks = append(i.localIPv6RejectLinks, subscriber.Close)
++		}
++	}
++	i.localIPv6RejectLinks = append(i.localIPv6RejectLinks, bypass.Close)
++	started = true
 +	return nil
 +}
 +
@@ -271,8 +365,8 @@
 +	return err
 +}
 +
-+func rejectIPv6Instructions(policyFD, selfPID int, defaultResult int32, tcp, udp bool) asm.Instructions {
-+	// bpf_sock_addr：IPv6 地址占字节 8–23，协议位于字节 36–39。
++func rejectIPv6Instructions(policyFD, bypassFD, selfPID int, defaultResult int32, tcp, udp, allowDNSPort bool) asm.Instructions {
++	// bpf_sock_addr：IPv6 地址占字节 8–23，目标端口占字节 24–27（低 16 位网络序），协议位于字节 36–39。
 +	instructions := asm.Instructions{asm.LoadMem(asm.R2, asm.R1, 36, asm.Word)}
 +	if !tcp {
 +		instructions = append(instructions, asm.JEq.Imm(asm.R2, unix.IPPROTO_TCP, "pass"))
@@ -280,7 +374,15 @@
 +	if !udp {
 +		instructions = append(instructions, asm.JEq.Imm(asm.R2, unix.IPPROTO_UDP, "pass"))
 +	}
-+	return append(instructions,
++	if allowDNSPort {
++		instructions = append(instructions,
++			asm.LoadMem(asm.R2, asm.R1, 24, asm.Word),
++			asm.And.Imm(asm.R2, 0xffff),
++			asm.HostTo(asm.BE, asm.R2, asm.Half),
++			asm.JEq.Imm(asm.R2, 53, "pass"),
++		)
++	}
++	instructions = append(instructions,
 +		asm.LoadMem(asm.R2, asm.R1, 8, asm.Word),
 +		asm.JNE.Imm(asm.R2, 0, "self"),
 +		asm.LoadMem(asm.R2, asm.R1, 12, asm.Word),
@@ -296,7 +398,21 @@
 +		asm.FnGetCurrentPidTgid.Call().WithSymbol("self"),
 +		asm.RSh.Imm(asm.R0, 32),
 +		asm.JEq.Imm(asm.R0, int32(selfPID), "pass"),
-+		asm.FnGetCurrentUidGid.Call(),
++	)
++	if bypassFD >= 0 {
++		instructions = append(instructions,
++			asm.StoreImm(asm.RFP, -4, 0, asm.Word),
++			asm.LoadMapPtr(asm.R1, bypassFD),
++			asm.Mov.Reg(asm.R2, asm.RFP),
++			asm.Add.Imm(asm.R2, -4),
++			asm.FnMapLookupElem.Call(),
++			asm.JEq.Imm(asm.R0, 0, "uid"),
++			asm.LoadMem(asm.R0, asm.R0, 0, asm.Word),
++			asm.JNE.Imm(asm.R0, 0, "pass"),
++		)
++	}
++	return append(instructions,
++		asm.FnGetCurrentUidGid.Call().WithSymbol("uid"),
 +		asm.HostTo(asm.BE, asm.R0, asm.Word),
 +		asm.StoreImm(asm.RFP, -8, 32, asm.Word),
 +		asm.StoreMem(asm.RFP, -4, asm.R0, asm.Word),
@@ -316,16 +432,16 @@
 +}
 --- a/protocol/ebpf/lifecycle_start.go
 +++ b/protocol/ebpf/lifecycle_start.go
-@@ -234,6 +234,9 @@
- 	if i.enableUDP && (i.localSocketAssignEnabled() || i.sharedSocketAssignEnabled()) {
- 		i.udpReplySockets.startSweeper(i.ctx)
+@@ -116,6 +116,9 @@
+ 		if err = i.startSharedRewriteDataPlane(sharedInterfaces, hostAddresses); err != nil {
+ 			return err
+ 		}
  	}
-+	if err := i.startLocalIPv6Rejection(); err != nil {
++	if err = i.startLocalIPv6Rejection(); err != nil {
 +		return E.Cause(err, "start managed IPv6 socket rejection")
 +	}
- 	i.logStartupSummaryLocked()
- 	return nil
- }
+ 	if cgroupBackend := i.cgroupBackendInstance(); cgroupBackend != nil {
+ 		if err = cgroupBackend.Attach(); err != nil {
 --- a/protocol/ebpf/lifecycle_close.go
 +++ b/protocol/ebpf/lifecycle_close.go
 @@ -27,6 +27,10 @@
