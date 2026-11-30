@@ -384,7 +384,7 @@
  		var spliced bool
  		spliced, err = m.spliceConnection(ctx, conn, remoteConn, onClose)
  		if err != nil {
-@@ -178,6 +186,21 @@
+@@ -184,6 +192,21 @@
  			return
  		}
  		remoteConn = spoofConn
@@ -404,11 +404,11 @@
 +			return
 +		}
  	}
- 	serverFirst := sniff.Skip(&metadata)
  	var done atomic.Bool
+ 	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
 --- /dev/null
 +++ b/route/netproxy_capture_linux.go
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,164 @@
 +package route
 +
 +import (
@@ -422,6 +422,9 @@
 +	"time"
 +
 +	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing/common"
++	E "github.com/sagernet/sing/common/exceptions"
 +	N "github.com/sagernet/sing/common/network"
 +	"golang.org/x/sys/unix"
 +)
@@ -472,14 +475,37 @@
 +	_ = bridge.SetDeadline(time.Time{})
 +	go func() {
 +		var done atomic.Bool
-+		if m.kickWriteHandshake(ctx, client, upstream, true, false, &done, onClose) ||
-+			m.kickWriteHandshake(ctx, upstream, client, true, true, &done, onClose) {
++		if m.kickNetProxyHandshake(ctx, client, upstream, false, &done, onClose) ||
++			m.kickNetProxyHandshake(ctx, upstream, client, true, &done, onClose) {
 +			_ = bridge.Close()
 +			_ = remoteBridge.Close()
 +			return
 +		}
 +		netProxyCaptureRelay(client, bridge, upstream, remoteBridge, onClose)
 +	}()
++	return true
++}
++
++func (m *ConnectionManager) kickNetProxyHandshake(ctx context.Context, source, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) bool {
++	if !N.NeedHandshakeForWrite(destination) {
++		return false
++	}
++	destinationWriter, _ := N.UnwrapCountWriter(destination, nil)
++	_ = destination.SetWriteDeadline(time.Now().Add(C.ReadPayloadTimeout))
++	_, err := destinationWriter.Write(nil)
++	_ = destination.SetWriteDeadline(time.Time{})
++	if err == nil || E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err) {
++		return false
++	}
++	if !done.Swap(true) && onClose != nil {
++		onClose(err)
++	}
++	common.Close(source, destination)
++	if !direction {
++		m.logger.ErrorContext(ctx, "connection upload handshake: ", err)
++	} else {
++		m.logger.ErrorContext(ctx, "connection download handshake: ", err)
++	}
 +	return true
 +}
 +
@@ -609,18 +635,18 @@
  	} else {
 --- a/route/router.go
 +++ b/route/router.go
-@@ -52,6 +52,8 @@
- 	trackers          []adapter.ConnectionTracker
- 	platformInterface adapter.PlatformInterface
+@@ -60,6 +60,8 @@
+ 	trackers                     []adapter.ConnectionTracker
+ 	platformInterface            adapter.PlatformInterface
  
 +	netProxySniffDestination bool
 +
  	processLookupMode      process.LookupMode
  	processCacheGeneration atomic.Uint64
  
-@@ -80,6 +82,8 @@
+@@ -90,6 +92,8 @@
  		pauseManager:      service.FromContext[pause.Manager](ctx),
- 		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
+ 		platformInterface: platformInterface,
  
 +		netProxySniffDestination: options.NetProxySniffDestination,
 +
@@ -806,7 +832,7 @@
 +}
 --- a/route/router.go
 +++ b/route/router.go
-@@ -249,6 +249,9 @@
+@@ -318,6 +320,9 @@
  	case adapter.StartStateStarted:
 +		if manager, ok := r.connection.(*ConnectionManager); ok && manager.NetProxyCaptureSocket != "" {
 +			r.startNetProxyReplay(manager.NetProxyCaptureSocket, scope)

@@ -2,14 +2,17 @@ package com.fanjv.netproxy.feature.routing
 
 import com.fanjv.netproxy.core.api.*
 
+import com.fanjv.netproxy.feature.apps.data.AppPackageRepository
 import com.fanjv.netproxy.feature.routing.model.LocalRuleDocument
 import com.fanjv.netproxy.feature.routing.model.LocalRuleSet
 import com.fanjv.netproxy.feature.routing.model.RuleField
 import com.fanjv.netproxy.feature.routing.model.policyRule
 import com.fanjv.netproxy.feature.routing.model.simpleRule
 import com.fanjv.netproxy.feature.routing.presentation.RuleIdentity
+import com.fanjv.netproxy.feature.routing.presentation.RuleSection
 import com.fanjv.netproxy.feature.routing.presentation.RoutingRulesState
 import com.fanjv.netproxy.feature.routing.presentation.RoutingRulesViewModel
+import com.fanjv.netproxy.feature.routing.presentation.groupedRules
 import com.fanjv.netproxy.feature.settings.data.ConfigRepository
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -38,13 +41,17 @@ class RoutingRulesViewModelTest {
         val revisions = mutableMapOf<String, String>()
         val readErrors = mutableMapOf<String, Exception>()
         var gate: CountDownLatch? = null
+        var readGate: CompletableDeferred<Unit>? = null
+        var appsSnapshot = """{"users":[]}"""
         val entered = CompletableDeferred<Unit>()
         val calls = mutableListOf<ApiTestRequest>()
 
         override suspend fun respond(request: ApiTestRequest): ModuleHttpResponse {
             calls += request
+            if (request.path == "/android/apps") return apiSuccess(appsSnapshot)
             val data = when (request.method) {
                 "GET" -> {
+                    readGate?.await()
                     (readErrors[request.target] ?: readError)?.let { throw it }
                     val saved = contents[request.target] ?: when (request.target) {
                         LocalRuleSet.Policy.target -> defaultRoute
@@ -69,8 +76,10 @@ class RoutingRulesViewModelTest {
         }
     }
 
-    private fun model(scope: CoroutineScope, transport: Transport) = RoutingRulesViewModel(
-        ConfigRepository(ModuleApiClient(transport = transport)), scope)
+    private fun model(scope: CoroutineScope, transport: Transport): RoutingRulesViewModel {
+        val client = ModuleApiClient(transport = transport)
+        return RoutingRulesViewModel(ConfigRepository(client), AppPackageRepository(client), scope)
+    }
 
     private fun RoutingRulesState.file(target: LocalRuleSet = LocalRuleSet.Proxy) = files.getValue(target)
 
@@ -80,6 +89,128 @@ class RoutingRulesViewModelTest {
 
     private suspend fun RoutingRulesViewModel.saved(): RoutingRulesState = withTimeout(5_000) {
         state.first { !it.isSaving }
+    }
+
+    @Test fun groupingKeepsDocumentAndIndexForApplicationAddressAndAdvancedRules() = runBlocking {
+        val transport = Transport().apply {
+            contents[LocalRuleSet.Proxy.target] = """{"version":1,"rules":[{"domain":"example.org"},{"domain":"example.net","port":443}]}"""
+            contents[LocalRuleSet.Direct.target] = """{"version":1,"rules":[{"package_name":"com.android.chrome"}]}"""
+            contents[LocalRuleSet.Block.target] = """{"version":1,"rules":[]}"""
+            contents[LocalRuleSet.Policy.target] = """{"route":{"rules":[{"type":"default","package_name":["com.example.test"],"action":"route","outbound":"AI"}]}}"""
+        }
+        val vm = model(this, transport)
+        vm.refresh()
+        val state = vm.loaded()
+        val grouped = state.groupedRules()
+        assertEquals(listOf(RuleIdentity(LocalRuleSet.Direct, 0), RuleIdentity(LocalRuleSet.Policy, 0)),
+            grouped.getValue(RuleSection.Apps).map { it.identity })
+        assertEquals("AI", grouped.getValue(RuleSection.Apps).last().policyTag)
+        assertEquals(RuleIdentity(LocalRuleSet.Proxy, 0), grouped.getValue(RuleSection.Address).single().identity)
+        assertEquals(RuleIdentity(LocalRuleSet.Proxy, 1), grouped.getValue(RuleSection.Advanced).single().identity)
+        assertFalse(transport.calls.any { it.mutation })
+    }
+
+    @Test fun ruleSheetDoesNotOpenAReusedIndexAfterRevisionChanges() = runBlocking {
+        val identity = RuleIdentity(LocalRuleSet.Direct, 0)
+        val transport = Transport().apply {
+            contents[identity.target.target] = """{"version":1,"rules":[{"domain":"new.example"}]}"""
+            revisions[identity.target.target] = "new-revision"
+        }
+        val vm = model(this, transport)
+        vm.openEditor(identity, "old-revision")
+        val state = vm.loaded()
+        assertNull(state.draft)
+        assertEquals("new-revision", state.file(identity.target).revision)
+        vm.save()
+        assertFalse(transport.calls.any { it.mutation })
+    }
+
+    @Test fun ruleSheetSavesMatchingRevisionAndCanOpenAnotherDraft() = runBlocking {
+        val transport = Transport()
+        val vm = model(this, transport)
+        val identity = RuleIdentity(LocalRuleSet.Direct, 0)
+        vm.openEditor(identity, transport.revision)
+        val opened = withTimeout(5_000) { vm.state.first { it.draft != null } }
+        assertEquals(identity.index, opened.draft?.index)
+        assertEquals(identity.target, opened.draft?.target)
+        vm.updateDraft(RuleField.DomainSuffix, "saved.example")
+        vm.save()
+        assertEquals(false, vm.saved().editor?.visible)
+        assertEquals("saved.example", LocalRuleDocument.parse(transport.contents.getValue(identity.target.target))
+            .rules.first().simpleRule()?.values?.single())
+        vm.dismiss()
+        vm.openEditor(identity, "saved-revision")
+        val reopened = withTimeout(5_000) { vm.state.first { it.draft != null } }
+        assertEquals("saved.example", reopened.draft?.text)
+        assertEquals(1, transport.calls.count { it.mutation })
+    }
+
+    @Test fun closingRuleSheetDuringReadDoesNotCreateAHiddenDraft() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val transport = Transport().apply { readGate = gate }
+        val vm = model(this, transport)
+        vm.openEditor(null, null)
+        assertTrue(vm.state.value.isLoading)
+        vm.closeEditor()
+        assertEquals(false, vm.state.value.editor?.visible)
+        vm.dismiss()
+        gate.complete(Unit)
+        assertNull(vm.loaded().draft)
+        assertNull(vm.state.value.editor)
+        assertFalse(transport.calls.any { it.mutation })
+    }
+
+    @Test fun newRuleSheetCanRetryAfterReadFailure() = runBlocking {
+        val transport = Transport().apply { readError = IllegalStateException("offline") }
+        val vm = model(this, transport)
+        vm.openEditor(null, null)
+        assertNull(vm.loaded().draft)
+        transport.readError = null
+        vm.openEditor(null, null, discardDraft = true)
+        val reopened = withTimeout(5_000) { vm.state.first { it.draft != null } }
+        assertTrue(reopened.editor?.visible == true)
+        assertFalse(transport.calls.any { it.mutation })
+    }
+
+    @Test fun applicationChoicesAreReadOnDemandAndDeduplicatedByPackage() = runBlocking {
+        val transport = Transport().apply {
+            appsSnapshot = """{"users":[
+                {"id":10,"name":"Work","revision":"a","apps":[
+                    {"package_name":"com.android.chrome","label":"Chrome (work)","uid":1010022,"system":false,"version_code":1,"last_update_time":1,"icon_key":"work"},
+                    {"package_name":"com.example.profile","label":"","uid":1010023,"system":false,"version_code":1,"last_update_time":1,"icon_key":""}
+                ]},
+                {"id":0,"name":"Owner","revision":"b","apps":[
+                    {"package_name":"com.android.chrome","label":"Chrome","uid":10022,"system":false,"version_code":1,"last_update_time":1,"icon_key":"owner"},
+                    {"package_name":"com.google.android.gms","label":"Google Play services","uid":10023,"system":true,"version_code":1,"last_update_time":1,"icon_key":"gms"}
+                ]}
+            ]}"""
+        }
+        val vm = model(this, transport)
+        vm.refresh()
+        vm.loaded()
+        vm.add()
+        vm.selectTarget(LocalRuleSet.Policy)
+        vm.selectPolicy("AI")
+        vm.updateDraft(RuleField.PackageName, "com.example.notinstalled")
+        assertEquals(0, transport.calls.count { it.path == "/android/apps" })
+
+        val apps = vm.installedApps()
+        assertEquals(listOf("com.android.chrome", "com.example.profile", "com.google.android.gms"), apps.map { it.packageName })
+        assertEquals("owner", apps.first().iconKey)
+        assertEquals("com.example.profile", apps[1].label)
+        assertEquals(apps, vm.installedApps())
+        assertEquals(1, transport.calls.count { it.path == "/android/apps" })
+        assertEquals("com.example.notinstalled", vm.state.value.draft?.text)
+
+        vm.updateDraft(RuleField.PackageName, "com.example.notinstalled\n${apps.first().packageName}")
+        assertTrue(transport.calls.none { it.mutation })
+        vm.save()
+        vm.saved()
+        val saved = transport.contents.getValue(LocalRuleSet.Policy.target)
+        val (destination, rule) = LocalRuleDocument.parse(saved, nativeRoute = true).rules
+            .mapNotNull { it.policyRule() }.single()
+        assertEquals("AI", destination)
+        assertEquals(listOf("com.example.notinstalled", "com.android.chrome"), rule.values)
     }
 
     @Test fun initialLoadMergesAllGroupsWithDistinctFileAndIndexIdentities() = runBlocking {
@@ -298,6 +429,67 @@ class RoutingRulesViewModelTest {
         assertTrue(transport.calls.filter { it.method == "PUT" }.all { it.target == "singbox/route" })
     }
 
+    @Test fun newPolicyRuleRequiresAnExplicitPositionInCustomRoute() = runBlocking {
+        val target = LocalRuleSet.Policy.target
+        val original = """{"route":{"final":"Proxy","rules":[{"ip_is_private":true,"outbound":"direct"}]}}"""
+        val transport = Transport().apply { contents[target] = original }
+        val vm = model(this, transport)
+        vm.refresh()
+        assertTrue(vm.loaded().canAddTo(LocalRuleSet.Policy))
+        vm.add()
+        vm.selectTarget(LocalRuleSet.Policy)
+        vm.selectPolicy("AI")
+        vm.updateDraft(RuleField.Domain, "example.org")
+        vm.save()
+        assertFalse(transport.calls.any { it.mutation })
+        vm.selectInsertion(0, "stale-revision")
+        assertNull(vm.state.value.draft?.insertion)
+        vm.selectInsertion(2, transport.revision)
+        assertNull(vm.state.value.draft?.insertion)
+        vm.selectInsertion(0, transport.revision)
+        vm.save()
+        val document = vm.saved().file(LocalRuleSet.Policy).document!!
+        assertEquals("AI", document.rules[0].policyRule()?.first)
+        assertEquals(LocalRuleDocument.parse(original, true), document.remove(0))
+        assertEquals(listOf(RuleIdentity(LocalRuleSet.Policy, 0)), vm.state.value.rules.filter { it.target == LocalRuleSet.Policy })
+    }
+
+    @Test fun insertionConflictKeepsDraftAndRequiresFreshPositionEvenOnDefaultRoute() = runBlocking {
+        val target = LocalRuleSet.Policy.target
+        val transport = Transport().apply {
+            contents[target] = """{"route":{"rules":[{"ip_is_private":true,"outbound":"direct"}]}}"""
+        }
+        val vm = model(this, transport)
+        vm.refresh()
+        vm.loaded()
+        vm.add()
+        vm.selectTarget(LocalRuleSet.Policy)
+        vm.selectPolicy("AI")
+        vm.updateDraft(RuleField.PackageName, "com.example.app")
+        vm.selectInsertion(0, transport.revision)
+        transport.applyError = ModuleApiException("config.conflict", "changed")
+        transport.revisions[target] = "external-revision"
+        transport.contents[target] = defaultRoute
+        vm.save()
+        assertTrue(vm.saved().file(LocalRuleSet.Policy).requiresReload)
+        vm.reloadPolicyDraft()
+        val refreshed = vm.loaded()
+        val draft = refreshed.draft!!
+        assertEquals("com.example.app", draft.text)
+        assertEquals(RuleField.PackageName, draft.field)
+        assertEquals("AI", draft.policyTag)
+        assertTrue(refreshed.needsInsertion(draft))
+        assertNull(draft.insertion)
+        assertEquals("external-revision", refreshed.file(LocalRuleSet.Policy).revision)
+        vm.save()
+        assertEquals(1, transport.calls.count { it.mutation })
+        transport.applyError = null
+        vm.selectInsertion(5, "external-revision")
+        vm.save()
+        assertEquals("AI", vm.saved().file(LocalRuleSet.Policy).document!!.rules[5].policyRule()?.first)
+        assertEquals("external-revision", transport.calls.last().text("revision"))
+    }
+
     @Test fun conflictRetainsTargetDraftAndOriginalRevisionUntilExplicitReload() = runBlocking {
         val transport = Transport()
         val vm = model(this, transport)
@@ -504,7 +696,7 @@ class RoutingRulesViewModelTest {
         assertFalse(transport.calls.any { it.method == "PUT" })
     }
 
-    @Test fun deleteFromEditorClosesDraftAndCancellationDoesNotWrite() = runBlocking {
+    @Test fun cancelingDeleteReturnsToExistingDraftWithoutWriting() = runBlocking {
         val transport = Transport()
         val vm = model(this, transport)
         vm.refresh()
@@ -513,10 +705,12 @@ class RoutingRulesViewModelTest {
         vm.edit(identity)
         vm.updateDraft(RuleField.DomainSuffix, "unsaved.example")
         vm.requestDelete(identity)
-        assertNull(vm.state.value.draft)
+        assertEquals("unsaved.example", vm.state.value.draft?.text)
         assertEquals(identity, vm.state.value.deleting)
-        vm.dismiss()
+        vm.save()
+        vm.cancelDelete()
         assertNull(vm.state.value.deleting)
+        assertEquals("unsaved.example", vm.state.value.draft?.text)
         assertEquals(loaded.files, vm.state.value.files)
         assertFalse(transport.calls.any { it.method == "PUT" })
     }
