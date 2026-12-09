@@ -57,11 +57,11 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.blur.layerBackdrop
-import com.fanjv.netproxy.core.ui.component.chromeIcon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.ExpandLess
-import top.yukonga.miuix.kmp.icon.extended.ExpandMore
-import top.yukonga.miuix.kmp.icon.extended.Ok
+import top.yukonga.miuix.kmp.icon.symbol.ExpandLess
+import top.yukonga.miuix.kmp.icon.symbol.ExpandMore1
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import com.fanjv.netproxy.core.ui.component.AppDialog as OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
@@ -119,7 +119,7 @@ internal fun PolicyGroupEditorScreen(
                             },
                         ) {
                             if (saving) InfiniteProgressIndicator(Modifier.size(20.dp))
-                            else Icon(chromeIcon(MiuixIcons.Ok), stringResource(R.string.save_text), tint = colorScheme.onSurface)
+                            else Icon(MiuixIcons.Symbol.Ok.toImageVector(), stringResource(R.string.save_text), tint = colorScheme.onSurface)
                         }
                     },
                 )
@@ -234,7 +234,7 @@ internal fun PolicyGroupEditorScreen(
                                         else -> stringResource(R.string.policy_group_selected_count, picked.size)
                                     },
                                     endActions = {
-                                        Icon(if (open) MiuixIcons.ExpandLess else MiuixIcons.ExpandMore, contentDescription = null)
+                                        Icon(if (open) MiuixIcons.Symbol.ExpandLess.toImageVector() else MiuixIcons.Symbol.ExpandMore1.toImageVector(), contentDescription = null)
                                     },
                                     onClick = {
                                         if (editable) expandedProvider = if (open) null else provider
@@ -308,7 +308,7 @@ internal fun PolicyGroupEditorScreen(
                                 title = stringResource(R.string.policy_group_filters),
                                 endActions = {
                                     Icon(
-                                        if (advanced) MiuixIcons.ExpandLess else MiuixIcons.ExpandMore,
+                                        if (advanced) MiuixIcons.Symbol.ExpandLess.toImageVector() else MiuixIcons.Symbol.ExpandMore1.toImageVector(),
                                         contentDescription = null,
                                         tint = colorScheme.onSurfaceVariantActions,
                                     )

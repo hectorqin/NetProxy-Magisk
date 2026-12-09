@@ -49,8 +49,9 @@ import top.yukonga.miuix.kmp.glass.GlassSearchOverlayDefaults
 import top.yukonga.miuix.kmp.glass.glassSearchBarTransition
 import top.yukonga.miuix.kmp.glass.rememberGlassSearchBarAlpha
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Close
-import top.yukonga.miuix.kmp.icon.glass.Search
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.symbol.toImageVector
 
 @Composable
 internal fun TrafficAppsScreen(viewModel: TrafficViewModel) {
@@ -96,7 +97,7 @@ internal fun TrafficAppsScreen(viewModel: TrafficViewModel) {
             TrafficFrame(R.string.traffic_capture_apps, onBack = leave,
                 topBarModifier = Modifier.glassSearchBarTransition(searching) { pageAlpha }, actions = {
                 AppBarButton(onClick = { searching = true }, enabled = editable) {
-                    Icon(MiuixIcons.Glass.Search, stringResource(R.string.search))
+                    Icon(MiuixIcons.Symbol.Search.toImageVector(), stringResource(R.string.search))
                 }
                 AppBarButton(onClick = { viewModel.saveCaptureApps(navigator::pop) }, enabled = ready) {
                     Icon(Icons.Rounded.Check, stringResource(R.string.common_confirm))
@@ -140,8 +141,8 @@ internal fun TrafficAppsScreen(viewModel: TrafficViewModel) {
                 expanded = searching, onDismissRequest = { searching = false },
                 label = stringResource(R.string.search),
                 horizontalInsetsModifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
-                searchIcon = MiuixIcons.Glass.Search,
-                closeIcon = MiuixIcons.Glass.Close,
+                searchIcon = MiuixIcons.Symbol.Search.toImageVector(),
+                closeIcon = MiuixIcons.Symbol.Close1.toImageVector(),
                 scrollOffset = { if (searchListState.firstVisibleItemIndex > 0) Float.MAX_VALUE
                     else searchListState.firstVisibleItemScrollOffset.toFloat() },
             ) { query ->
