@@ -17,7 +17,7 @@ interface CaptureMessage {
   headers_truncated: boolean
   trailers?: Record<string, string[]>
   trailers_truncated?: boolean
-  grpc?: { status?: string, message?: string, messages: GRPCMessage[], truncated?: boolean }
+  grpc?: { protocol?: string, status?: string, message?: string, messages: GRPCMessage[], truncated?: boolean }
   body: CaptureBody
 }
 
@@ -40,9 +40,22 @@ interface WebSocketFrame {
   opcode: number
   size: number
   text?: string
+  preview?: string
+  fields?: ProtoField[]
   truncated: boolean
   close_code?: number
   compressed?: boolean
+}
+
+interface SSEEvent {
+  index: number
+  event?: string
+  id?: string
+  data?: string
+  retry?: number
+  size: number
+  offset_ms?: number
+  truncated?: boolean
 }
 
 interface RewriteMatch {
@@ -65,6 +78,7 @@ export interface CaptureDetail {
   status: number
   outbound: string
   duration_ms: number
+  streaming?: boolean
   protocol?: string
   sequence?: number
   passthrough_reason?: string
@@ -72,8 +86,13 @@ export interface CaptureDetail {
   source_app?: { uid: number, user_id: number, package?: string }
   exit?: { inbound?: string, chain?: { tag: string, type: string }[], remote?: string, package?: string, uid?: number, process?: string }
   http?: {
-    url: string, url_truncated: boolean, request: CaptureMessage, response: CaptureMessage, rewrites?: RewriteMatch[]
+    url: string
+    url_truncated: boolean
+    request: CaptureMessage
+    response: CaptureMessage
+    rewrites?: RewriteMatch[]
     websocket?: { frames: WebSocketFrame[], truncated: boolean, messages?: WebSocketFrame[], messages_truncated?: boolean }
+    sse?: { events: SSEEvent[], comment_count?: number, truncated?: boolean }
   }
 }
 
@@ -86,7 +105,8 @@ const errors: Record<string, string> = {
 }
 const passthroughReasons: Record<string, string> = {
   certificate_rejected: '客户端拒绝 TLS 证书', certificate_bypassed: '证书拒绝后的跳过连接',
-  client_ca_untrusted: '客户端不信任证书颁发机构', excluded_host: '主机在排除名单中',
+  client_ca_untrusted: '客户端不信任证书颁发机构', ech_required: '客户端要求 TLS 加密握手（ECH）',
+  excluded_host: '主机在排除名单中',
   client_handshake_closed: '客户端在 TLS 握手期间关闭连接',
   client_handshake_timeout: '客户端 TLS 握手超时', client_handshake_failed: '客户端 TLS 握手失败',
   upstream_handshake_timeout: '上游 TLS 握手超时', upstream_handshake_failed: '上游 TLS 握手失败',
@@ -163,6 +183,46 @@ export function captureHex(data: string): string {
   }
 }
 
+export function asCaptureCurl(method: string, detail: NonNullable<CaptureDetail['http']>, protocol?: string, streaming?: boolean): string {
+  const quote = (value: string) => `'${value.replace(/'/g, `'\"'\"'`)}'`
+  const request = detail.request
+  const body = request.body
+  const headers = request.headers ?? {}
+  let encoded: string | null = null
+  if (body.format === 'base64') encoded = body.data
+  else if (body.data.includes('\u0000')) {
+    const bytes = new TextEncoder().encode(body.data)
+    encoded = btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''))
+  }
+  const args: string[] = ['curl -q --globoff']
+  if (protocol === 'h2') args.push('--http2')
+  if (detail.sse) args.push('--no-buffer')
+  args.push(`--request ${quote(method)}`)
+  for (const [name, values] of Object.entries(headers)) {
+    const lower = name.toLowerCase()
+    if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'proxy-authorization' ||
+      (body.decoded && lower === 'content-encoding')) continue
+    for (const val of values) {
+      args.push(`--header ${quote(val === '' ? `${name};` : `${name}: ${val}`)}`)
+    }
+  }
+  if (body.data.length > 0) {
+    if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+      args.push(`--header 'Content-Type:'`)
+    }
+    if (encoded !== null) args.push('--data-binary @-')
+    else if (body.data.startsWith('@')) args.push(`--data-raw ${quote(body.data)}`)
+    else args.push(`--data-binary ${quote(body.data)}`)
+  }
+  args.push(`-- ${quote(detail.url)}`)
+  const joined = args.join(' ')
+  const command = encoded ? `printf %s ${quote(encoded)} | base64 -d | ${joined}` : joined
+  const incomplete = streaming || detail.url_truncated || request.headers_truncated ||
+    Boolean(request.trailers && Object.keys(request.trailers).length) || request.trailers_truncated ||
+    body.truncated || body.blob
+  return incomplete ? `# Capture incomplete; replay may differ\n${command}` : command
+}
+
 function fields(title: string, data: Record<string, string[]> | null, truncated?: boolean) {
   const headers = section(title, true)
   const lines: string[] = []
@@ -192,12 +252,18 @@ function protoFields(parent: HTMLElement, entries: ProtoField[]) {
   }
 }
 
+function grpcSectionTitle(protocol?: string): string {
+  if (protocol === 'protobuf') return 'Protobuf'
+  if (protocol === 'grpc-web') return 'gRPC-Web · Protobuf'
+  return 'gRPC · Protobuf'
+}
+
 function message(title: string, data: CaptureMessage) {
   const node = section(title)
   node.append(fields('头字段', data.headers, data.headers_truncated))
   if (data.trailers || data.trailers_truncated) node.append(fields('尾字段（Trailers）', data.trailers ?? null, data.trailers_truncated))
   if (data.grpc) {
-    const grpc = section('gRPC · Protobuf', true)
+    const grpc = section(grpcSectionTitle(data.grpc.protocol), true)
     line(grpc, 'grpc-status', data.grpc.status)
     line(grpc, 'grpc-message', data.grpc.message)
     data.grpc.messages.forEach((msg, index) => {
@@ -206,7 +272,7 @@ function message(title: string, data: CaptureMessage) {
       if (msg.truncated) row.append(element('p', '消息无法完整解析。'))
       grpc.append(row)
     })
-    if (data.grpc.truncated) grpc.append(element('p', '仅显示部分 gRPC 消息。'))
+    if (data.grpc.truncated) grpc.append(element('p', '仅显示部分消息。'))
     node.append(grpc)
   }
 
@@ -244,12 +310,18 @@ export function renderCaptureDetail(data: CaptureDetail): HTMLElement {
   const article = element('article')
   article.className = 'capture-detail'
   const overview = section('概览与代理出口', true)
-  line(overview, '会话', `${data.method} ${data.host}${data.status > 0 ? ` · ${data.status}` : ''}`)
+  line(overview, '会话', `${data.method} ${data.host}${data.status > 0 ? ` · ${data.status}` : ''}${data.streaming ? ' · 流式传输中' : ''}`)
   line(overview, '耗时', `${data.duration_ms} ms`)
   line(overview, '协议', data.protocol)
   line(overview, '连接内序号', data.sequence)
   line(overview, '完整 URL', data.http?.url)
   if (data.http?.url_truncated) overview.append(element('p', 'URL 已截断'))
+  if (data.http) {
+    overview.append(copy('复制 URL', data.http.url))
+    if (!data.http.websocket && (data.http.url.startsWith('http://') || data.http.url.startsWith('https://'))) {
+      overview.append(copy('复制为 cURL', asCaptureCurl(data.method, data.http, data.protocol, data.streaming)))
+    }
+  }
   line(overview, '入站', data.exit?.inbound)
   line(overview, '匹配的出站', data.outbound)
   if (data.passthrough_reason) {
@@ -293,6 +365,9 @@ export function renderCaptureDetail(data: CaptureDetail): HTMLElement {
     rewrites.append(row)
   }
   article.append(rewrites, message('请求', data.http.request), message('响应', data.http.response))
+  if (data.http.sse) {
+    article.append(sseDetails(data.http.sse))
+  }
   if (data.http.websocket) {
     const ws = data.http.websocket
     if (ws.messages) article.append(socketDetails('WebSocket 消息', ws.messages, ws.messages_truncated))
@@ -301,14 +376,35 @@ export function renderCaptureDetail(data: CaptureDetail): HTMLElement {
   return article
 }
 
+function sseDetails(sse: NonNullable<NonNullable<CaptureDetail['http']>['sse']>) {
+  const container = section(`SSE 事件流 · ${sse.events.length}`, true)
+  if (sse.comment_count) line(container, '心跳与注释行', sse.comment_count)
+  if (!sse.events.length) container.append(element('p', '尚未收到已提交的 SSE 事件。'))
+  for (const ev of sse.events) {
+    const title = [`#${ev.index}`, ev.event || 'message', ev.offset_ms === undefined ? '' : `+${ev.offset_ms} ms`, `${ev.size} 字节`].filter(Boolean).join(' · ')
+    const row = section(title, ev.index <= 8)
+    line(row, 'id', ev.id)
+    line(row, 'retry', ev.retry === undefined ? undefined : `${ev.retry} ms`)
+    if (ev.data) {
+      row.append(element('pre', formatCaptureBody(ev.data, 'application/json')))
+    }
+    if (ev.truncated) row.append(element('p', '事件内容已截断。'))
+    container.append(row)
+  }
+  if (sse.truncated) container.append(element('p', '仅显示部分 SSE 事件或流尚未结束。'))
+  return container
+}
+
 function socketDetails(title: string, frames: WebSocketFrame[], truncated?: boolean) {
   const socket = section(title, true)
   for (const frame of frames) {
     line(socket, frame.direction === 'send' ? '发送' : '接收',
       `0x${frame.opcode.toString(16)} · ${frame.size} 字节${frame.compressed ? ' · 压缩' : ''}`)
     line(socket, '关闭码', frame.close_code)
+    if (frame.fields?.length) protoFields(socket, frame.fields)
     if (frame.text) socket.append(element('pre', frame.text))
-    if (frame.truncated) socket.append(element('p', '文本预览不完整。'))
+    else if (frame.preview) socket.append(element('pre', frame.preview))
+    if (frame.truncated) socket.append(element('p', '预览不完整。'))
   }
   if (truncated) socket.append(element('p', '仅显示前 64 条。'))
   return socket

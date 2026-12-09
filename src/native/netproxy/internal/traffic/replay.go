@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"math"
@@ -50,7 +50,7 @@ func (c *Controller) Replay(ctx context.Context, input ReplayInput) (string, err
 	if !ok {
 		return "", ErrReplayRecord
 	}
-	if original.HTTP == nil || original.HTTP.WebSocket != nil {
+	if original.Streaming || original.HTTP == nil || original.HTTP.WebSocket != nil {
 		return "", ErrReplayRequest
 	}
 	edit := input.Edit
@@ -191,12 +191,15 @@ func (s *session) openRoutedTransport(req *http.Request, owner *SourceApp) (*htt
 		_ = bridge.Close()
 	}
 	_ = bridge.SetDeadline(time.Now().Add(5 * time.Second))
-	err := json.NewEncoder(bridge).Encode(struct {
+	payload, err := json.Marshal(struct {
 		Destination string  `json:"destination"`
 		UID         *uint32 `json:"uid,omitempty"`
-		UserID      uint32  `json:"user_id,omitempty"`
+		UserID      uint32  `json:"user_id,omitzero"`
 		Package     string  `json:"package,omitempty"`
-	}{net.JoinHostPort(req.URL.Hostname(), port), replayUID(owner), replayUser(owner), replayPackage(owner)})
+	}{net.JoinHostPort(req.URL.Hostname(), port), replayUID(owner), replayUser(owner), replayPackage(owner)}, json.Deterministic(true))
+	if err == nil {
+		_, err = bridge.Write(append(payload, '\n'))
+	}
 	var ack [1]byte
 	if err != nil {
 		closeBridge()
@@ -244,7 +247,10 @@ func (s *session) replay(req *http.Request, original Record) (string, error) {
 	}
 	defer closeRoute()
 	now := time.Now()
+	reqHeaders := req.Header.Clone()
+	reqHeaders.Set("Host", req.URL.Host)
 	capture := &captureReader{ReadCloser: req.Body}
+	capture.body.initMediaAt(reqHeaders, nil, now)
 	if req.Body != nil && req.Body != http.NoBody {
 		req.Body = capture
 	}
@@ -273,14 +279,17 @@ func (s *session) replay(req *http.Request, original Record) (string, error) {
 	}
 	entry.ReplayUnattributed = owner == nil
 	entry.ReplayRouteChanged = entry.ReplayOriginal != nil && !slices.Equal(entry.ReplayOriginal.Chain, entry.Exit.Chain)
-	headers := req.Header.Clone()
-	headers.Set("Host", req.URL.Host)
+	headers := reqHeaders
 	detail := &HTTPDetail{URL: req.URL.String(), Request: captureMessage(headers), Response: captureMessage(response.Header)}
-	detail.Request.setBody(capture.body.body(headers, req.ContentLength, !capture.eof.Load() && req.ContentLength < 0))
+	reqIncomplete := !capture.eof.Load() && req.ContentLength < 0
+	detail.Request.setBody(capture.body.body(headers, req.ContentLength, reqIncomplete))
+	detail.Request.setGRPC(&capture.body, reqIncomplete)
 	var responseBody bodyCapture
-	responseBody.initMedia(response.Header, s.controller.mediaFactory(s))
+	responseBody.initMediaAt(response.Header, s.controller.mediaFactory(s), now)
 	_, err = io.Copy(&responseBody, response.Body)
 	detail.Response.setTrailers(response.Trailer)
+	detail.Response.setGRPC(&responseBody, err != nil)
+	detail.setSSE(&responseBody, err != nil)
 	detail.Response.setBody(responseBody.body(response.Header, response.ContentLength, err != nil))
 	entry.DurationMS = time.Since(now).Milliseconds()
 	id := s.controller.recordMediaDetail(s, entry, detail, nil, responseBody.finishMedia())

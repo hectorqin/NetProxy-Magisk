@@ -12,7 +12,7 @@
     <string name="traffic_rules_summary">Gerenciar scripts de solicitação e resposta</string>
     <string name="traffic_https_active">Descriptografia HTTPS ativada</string>
     <string name="traffic_https_inactive">Descriptografia HTTPS desativada</string>
-    <string name="traffic_search">Pesquisar host ou URL</string>
+    <string name="traffic_search">Pesquisar em URL, cabeçalhos, corpo ou quadros</string>
     <string name="traffic_no_matches">Nenhuma sessão corresponde aos filtros</string>
     <string name="traffic_filter_all">Todos</string>
     <string name="traffic_domain_filter">Domínio</string>
@@ -64,6 +64,7 @@
     <string name="traffic_tls_failed">Falha na negociação</string>
     <string name="traffic_certificate_rejected">O cliente rejeitou o certificado TLS</string>
     <string name="traffic_ca_untrusted">O cliente não confiou na autoridade certificadora</string>
+    <string name="traffic_ech_required">O cliente exigiu TLS ClientHello criptografado (ECH)</string>
     <string name="traffic_ca_user_store">CA no repositório do usuário Android</string>
     <string name="traffic_ca_system_store">CA no repositório do sistema (namespace init)</string>
     <string name="traffic_ca_store_present">Encontrada</string>
@@ -975,4 +976,15 @@
     <string name="traffic_bypass_app">App: %1$s · Usuário do Android: %2$d</string>
     <string name="traffic_bypass_created">Adicionada em: %1$s</string>
     <string name="traffic_bypass_unknown">Não registrado</string>
+    <string name="traffic_streaming">Em transmissão</string>
+    <string name="traffic_sse_events">Fluxo de eventos SSE</string>
+    <string name="traffic_sse_comments">Comentários e pulsos</string>
+    <string name="traffic_sse_empty">Nenhum evento SSE recebido ainda.</string>
+    <string name="traffic_match_request_header">Cabeçalho req.</string>
+    <string name="traffic_match_response_header">Cabeçalho resp.</string>
+    <string name="traffic_match_request_body">Corpo req.</string>
+    <string name="traffic_match_response_body">Corpo resp.</string>
+    <string name="traffic_match_protobuf">Protobuf</string>
+    <string name="traffic_match_websocket">WebSocket</string>
+    <string name="traffic_match_sse">SSE</string>
 </resources>

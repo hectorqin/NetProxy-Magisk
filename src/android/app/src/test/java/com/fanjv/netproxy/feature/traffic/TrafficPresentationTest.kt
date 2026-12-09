@@ -8,6 +8,8 @@ import com.fanjv.netproxy.feature.traffic.data.CaptureHop
 import com.fanjv.netproxy.feature.traffic.data.CapturedBody
 import com.fanjv.netproxy.feature.traffic.data.CapturedHttp
 import com.fanjv.netproxy.feature.traffic.data.CapturedMessage
+import com.fanjv.netproxy.feature.traffic.data.SseDetail
+import com.fanjv.netproxy.feature.traffic.data.SseEvent
 import com.fanjv.netproxy.feature.traffic.presentation.SessionGrouping
 import com.fanjv.netproxy.feature.traffic.presentation.asCurl
 import com.fanjv.netproxy.feature.traffic.presentation.bodyChunks
@@ -17,6 +19,9 @@ import com.fanjv.netproxy.feature.traffic.presentation.captureMediaName
 import com.fanjv.netproxy.feature.traffic.presentation.displayBody
 import com.fanjv.netproxy.feature.traffic.presentation.groupSessions
 import com.fanjv.netproxy.feature.traffic.presentation.matchesSession
+import com.fanjv.netproxy.feature.traffic.data.CaptureDetail
+import com.fanjv.netproxy.feature.traffic.data.mergedWith
+import com.fanjv.netproxy.feature.traffic.data.normalizeCaptureSearchQuery
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -119,5 +124,55 @@ class TrafficPresentationTest {
         assertTrue(command.contains("curl -q --globoff"))
         assertTrue(command.contains("--header 'X-Empty;'"))
         assertTrue(command.contains("--data-raw '@not-a-file'"))
+    }
+
+    @Test fun serverMatchedQueryKeepsDeepBodyAndHeaderHitsVisible() {
+        val deepHit = CaptureRecord("2026-01-01T00:00:00Z", "POST", "api.example.test", "Proxy", 200,
+            durationMs = 5, target = "/v1/sync", matchHint = "response.body", streaming = true)
+        assertFalse(deepHit.matchesSession("secret_token", null, null, null))
+        assertTrue(deepHit.matchesSession("secret_token", "POST", 2, null, serverMatchedQuery = "secret_token"))
+        // 退格删字与前向追加字符的防抖期间，已匹配旧查询词的深层命中记录保持可见，无关词立即隐藏。
+        assertTrue(deepHit.matchesSession("secret_tok", "POST", 2, null, serverMatchedQuery = "secret_token"))
+        assertTrue(deepHit.matchesSession("secret_token_extra", "POST", 2, null, serverMatchedQuery = "secret_token"))
+        assertFalse(deepHit.matchesSession("unrelated_keyword", "POST", 2, null, serverMatchedQuery = "secret_token"))
+    }
+
+    @Test fun searchQueryNormalizationRespectsUtf8ByteLimitAndSurrogates() {
+        val cjk = "测".repeat(200) // 600 UTF-8 字节
+        val normalized = normalizeCaptureSearchQuery("  $cjk  ")
+        assertTrue(normalized.encodeToByteArray().size <= 512)
+        assertEquals(170, normalized.length)
+
+        val emoji = "a".repeat(510) + "🚀" // 510 + 4 = 514 字节，不应截出半个代理对
+        val trimmedEmoji = normalizeCaptureSearchQuery(emoji)
+        assertEquals(510, trimmedEmoji.encodeToByteArray().size)
+        assertFalse(trimmedEmoji.last().isHighSurrogate())
+    }
+
+    @Test fun recordMergedWithDetailUpdatesPostStreamAuditFields() {
+        val initial = CaptureRecord("2026-01-01T00:00:00Z", "POST", "grpc.example.test", "Proxy", 0,
+            durationMs = 12, streaming = true)
+        val detail = CaptureDetail(
+            streaming = false, status = 200, durationMs = 450,
+            rewrite = "response", rewritten = true, protocol = "h2",
+        )
+        val merged = initial.mergedWith(detail)
+        assertFalse(merged.streaming)
+        assertEquals(200, merged.status)
+        assertEquals(450L, merged.durationMs)
+        assertTrue(merged.rewritten)
+        assertEquals("response", merged.rewrite)
+        assertEquals("h2", merged.protocol)
+    }
+
+    @Test fun curlAddsHttp2NoBufferAndStreamingIncompleteHeader() {
+        val body = CapturedBody("", "text", "text/plain", truncated = false)
+        val message = CapturedMessage(emptyMap(), false, body)
+        val sse = SseDetail(events = listOf(SseEvent(index = 1, event = "delta", data = "hi", size = 2, offsetMs = 10)))
+        val detail = CapturedHttp("https://example.test/v1/events", false, message, message, sse = sse)
+        val command = asCurl("GET", detail, protocol = "h2", streaming = true)
+        assertTrue(command.startsWith("# Capture incomplete"))
+        assertTrue(command.contains("--http2"))
+        assertTrue(command.contains("--no-buffer"))
     }
 }

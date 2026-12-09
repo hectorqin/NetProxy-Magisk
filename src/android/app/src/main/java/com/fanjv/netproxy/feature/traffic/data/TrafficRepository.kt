@@ -87,6 +87,8 @@ internal data class CaptureRecord(
     @SerialName("replay_original_exit") val replayOriginalExit: CaptureExit? = null,
     @SerialName("replay_route_changed") val replayRouteChanged: Boolean = false,
     @SerialName("replay_unattributed") val replayUnattributed: Boolean = false,
+    val streaming: Boolean = false,
+    @SerialName("match_hint") val matchHint: String? = null,
 )
 
 @Serializable
@@ -150,7 +152,26 @@ internal data class CaptureExit(
 internal data class CaptureHop(val tag: String, val type: String)
 
 @Serializable
-internal data class CaptureDetail(val http: CapturedHttp? = null)
+internal data class CaptureDetail(
+    val http: CapturedHttp? = null,
+    val streaming: Boolean = false,
+    val status: Int? = null,
+    @SerialName("duration_ms") val durationMs: Long? = null,
+    val rewrite: String? = null,
+    val rewritten: Boolean? = null,
+    @SerialName("passthrough_reason") val passthroughReason: String? = null,
+    val protocol: String? = null,
+)
+
+internal fun CaptureRecord.mergedWith(detail: CaptureDetail): CaptureRecord = copy(
+    streaming = detail.streaming,
+    status = detail.status?.takeIf { it > 0 } ?: status,
+    durationMs = detail.durationMs ?: durationMs,
+    rewrite = detail.rewrite ?: rewrite,
+    rewritten = detail.rewritten ?: rewritten,
+    passthroughReason = detail.passthroughReason ?: passthroughReason,
+    protocol = detail.protocol ?: protocol,
+)
 
 @Serializable
 internal data class CapturedHttp(
@@ -161,7 +182,51 @@ internal data class CapturedHttp(
     val rewrites: List<RewriteMatch> = emptyList(),
     val breakpoints: List<CaptureBreakpointAudit> = emptyList(),
     val websocket: WebSocketDetail? = null,
+    val sse: SseDetail? = null,
 )
+
+@Serializable
+internal data class SseDetail(
+    val events: List<SseEvent> = emptyList(),
+    @SerialName("comment_count") val commentCount: Int = 0,
+    val truncated: Boolean = false,
+)
+
+@Serializable
+internal data class SseEvent(
+    val index: Int,
+    val event: String? = null,
+    val id: String? = null,
+    val data: String? = null,
+    val retry: Long? = null,
+    val size: Int = 0,
+    @SerialName("offset_ms") val offsetMs: Long? = null,
+    val truncated: Boolean = false,
+)
+
+internal const val MaxCaptureSearchQueryBytes = 512
+
+// 按 UTF-8 字节上限安全裁剪搜索词，避免多字节字符截断成非法代理对或触发服务端 400。
+internal fun normalizeCaptureSearchQuery(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length * 4 <= MaxCaptureSearchQueryBytes) return trimmed
+    var bytes = 0
+    var index = 0
+    while (index < trimmed.length) {
+        val codePoint = Character.codePointAt(trimmed, index)
+        val charCount = Character.charCount(codePoint)
+        val utf8Len = when {
+            codePoint <= 0x7F -> 1
+            codePoint <= 0x7FF -> 2
+            codePoint <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (bytes + utf8Len > MaxCaptureSearchQueryBytes) break
+        bytes += utf8Len
+        index += charCount
+    }
+    return trimmed.substring(0, index).trimEnd()
+}
 
 @Serializable
 internal data class WebSocketDetail(
@@ -177,6 +242,8 @@ internal data class WebSocketFrame(
     val opcode: Int,
     val size: Long,
     val text: String? = null,
+    val preview: String? = null,
+    val fields: List<ProtoField> = emptyList(),
     val truncated: Boolean,
     @SerialName("close_code") val closeCode: Int? = null,
     val compressed: Boolean = false,
@@ -221,6 +288,7 @@ internal data class CapturedMessage(
 
 @Serializable
 internal data class GrpcDetail(
+    val protocol: String? = null,
     val messages: List<GrpcMessage>,
     val truncated: Boolean = false,
     val status: String? = null,
@@ -299,8 +367,9 @@ internal class TrafficRepository(private val api: ModuleApiClient, private val c
     suspend fun records(batch: String? = null): List<CaptureRecord> =
         api.read("/traffic/list", if (batch == null) emptyMap() else mapOf("batch" to batch))
     suspend fun page(batch: String? = null, before: String? = null, since: String? = null, oldest: String? = null,
-        host: String? = null, responseTypes: Set<String> = emptySet()): CapturePage {
-        val unfiltered = host == null && responseTypes.isEmpty()
+        host: String? = null, responseTypes: Set<String> = emptySet(), query: String? = null): CapturePage {
+        val normalizedQuery = query?.let(::normalizeCaptureSearchQuery)?.takeIf { it.isNotEmpty() }
+        val unfiltered = host == null && responseTypes.isEmpty() && normalizedQuery == null
         if (unfiltered && batch != null && before != null && oldest != null) {
             cache?.read(batch, oldest, before)?.let { return it }
         }
@@ -309,6 +378,7 @@ internal class TrafficRepository(private val api: ModuleApiClient, private val c
             before?.let { put("before", it) }
             since?.let { put("since", it) }
             host?.let { put("host", it) }
+            normalizedQuery?.let { put("query", it) }
             putAll(responseTypes.responseTypeQuery())
         })
         if (unfiltered && batch != null && before != null && page.batch == batch && page.oldest != null) {

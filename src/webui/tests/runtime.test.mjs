@@ -9,7 +9,7 @@ import { createPoller } from '../src/polling.ts'
 import { complete, replaceCompletion } from '../src/autocomplete.ts'
 import { parseCommandLine } from '../src/command.ts'
 import { formatCtlOutput } from '../src/format.ts'
-import { captureHex, formatCaptureBody } from '../src/capture-detail.ts'
+import { asCaptureCurl, captureHex, formatCaptureBody } from '../src/capture-detail.ts'
 import { mockCtl } from '../src/mock.ts'
 import { COMMANDS } from '../src/commands.ts'
 
@@ -27,6 +27,7 @@ test('透明抓包帮助、补全与预览只提供只读状态', () => {
   assert.deepEqual(complete('api traffic pa').candidates, ['page', 'paused'])
   assert.deepEqual(complete('api traffic res').candidates, ['resend', 'resume', 'response-types'])
   assert.deepEqual(complete('api traffic page --res').candidates, ['--response-types'])
+  assert.deepEqual(complete('api traffic page --q').candidates, ['--query'])
   assert.deepEqual(complete('api traffic export --res').candidates, ['--response-types'])
   assert.deepEqual(decodeCtlResult(mockCtl(['api', 'traffic', 'response-types'])).data[0], { type: 'json', count: 0 })
   assert.deepEqual(complete('api traffic ab').candidates, ['abort'])
@@ -146,6 +147,21 @@ test('抓包正文仅格式化有效 JSON，保留原始文本与截断内容', 
   assert.equal(formatCaptureBody('q=test+file&empty=', 'application/x-www-form-urlencoded'), 'q = test file\nempty = ')
   assert.equal(formatCaptureBody('<p><b/></p>', 'text/html'), '<p>\n<b/>\n</p>')
   assert.equal(captureHex('AH//'), '00 7f ff')
+  const curl = asCaptureCurl('POST', {
+    url: 'https://example.test/v1/stream',
+    url_truncated: false,
+    request: {
+      headers: { 'X-Token': ["don't"], 'Content-Length': ['9'] },
+      headers_truncated: false,
+      body: { data: '@literal', format: 'text', truncated: false },
+    },
+    response: { headers: {}, headers_truncated: false, body: { data: '', format: 'text', truncated: false } },
+    sse: { events: [] },
+  }, 'h2', true)
+  assert.match(curl, /^# Capture incomplete/)
+  assert.match(curl, /--http2 --no-buffer/)
+  assert.match(curl, /--data-raw '@literal'/)
+  assert.doesNotMatch(curl, /Content-Length/)
 })
 
 test('策略组选择结果未知时保留核心错误，不伪造确认', () => {

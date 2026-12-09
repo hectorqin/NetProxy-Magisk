@@ -1,7 +1,7 @@
 package httpapi
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,7 +32,7 @@ func TestTrafficHARDownloadAndImport(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+s.config.Secret)
 	w = httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || !json.Valid(w.Body.Bytes()) ||
+	if w.Code != http.StatusOK || !jsontext.Value(w.Body.Bytes()).IsValid() ||
 		w.Header().Get("Content-Disposition") != `attachment; filename="capture.har"` ||
 		!strings.Contains(w.Body.String(), "sample") {
 		t.Fatalf("export = %d %s", w.Code, w.Body.String())
@@ -423,5 +423,32 @@ func TestTrafficBodyAuthenticationAndRanges(t *testing.T) {
 	}
 	if w := fetch(true, ""); w.Code != http.StatusOK || w.Body.String() != "abcdef" {
 		t.Fatalf("whole body: %d %q", w.Code, w.Body)
+	}
+}
+
+func TestTrafficPageFullTextQueryAndValidation(t *testing.T) {
+	s := resourceFixture(t)
+	fixture := `{"log":{"version":"1.2","entries":[` +
+		`{"startedDateTime":"2026-01-01T00:00:00Z","time":10,"request":{"method":"POST","url":"https://api.example.test/v1/login","headers":[{"name":"X-Trace","value":"trace-alpha-99"}]},"response":{"status":200,"content":{"text":"{\"ok\":true}","mimeType":"application/json","size":11}}},` +
+		`{"startedDateTime":"2026-01-01T00:00:01Z","time":20,"request":{"method":"GET","url":"https://api.example.test/v1/stream"},"response":{"status":200,"content":{"text":"","mimeType":"text/event-stream","size":0}},"_netproxy":{"sse":{"events":[{"index":1,"event":"delta","data":"stream-secret-42","size":16,"offset_ms":5}]}}}` +
+		`]}}`
+	var batch traffic.Batch
+	resourceAssertSuccess(t, s, http.MethodPost, trafficRoute+"import?name=query.har", fixture, "traffic.har_imported", &batch)
+
+	var headerPage traffic.HistoryPage
+	resourceAssertSuccess(t, s, http.MethodGet, trafficRoute+"page?batch="+batch.ID+"&query=TRACE-ALPHA-99", "", "traffic.page", &headerPage)
+	if len(headerPage.Entries) != 1 || headerPage.Entries[0].Target != "/v1/login" || headerPage.Entries[0].MatchHint != "request.header" {
+		t.Fatalf("unexpected header search result: %+v", headerPage)
+	}
+
+	var ssePage traffic.HistoryPage
+	resourceAssertSuccess(t, s, http.MethodGet, trafficRoute+"page?batch="+batch.ID+"&query=stream-secret-42", "", "traffic.page", &ssePage)
+	if len(ssePage.Entries) != 1 || ssePage.Entries[0].Target != "/v1/stream" || ssePage.Entries[0].MatchHint != "sse" {
+		t.Fatalf("unexpected sse search result: %+v", ssePage)
+	}
+
+	w, _ := resourceRequest(t, s, http.MethodGet, trafficRoute+"page?batch="+batch.ID+"&query="+strings.Repeat("x", traffic.MaxSearchQueryBytes+1), "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized query, got %d", w.Code)
 	}
 }

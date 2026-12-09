@@ -44,6 +44,8 @@ type Entry struct {
 	ReplayUnattributed bool       `json:"replay_unattributed,omitempty"`
 	DurationMS         int64      `json:"duration_ms"`
 	Imported           bool       `json:"imported,omitempty"`
+	Streaming          bool       `json:"streaming,omitzero"`
+	MatchHint          string     `json:"match_hint,omitempty"`
 }
 
 type Status struct {
@@ -63,6 +65,8 @@ type Controller struct {
 	rulesByHost   map[string][]int
 	breakpoints   breakpointState
 	session       *session
+	clearGen      uint64
+	inFlight      []*activeCapture
 	entries       [maxEntries]Record
 	detailBytes   int
 	count         int
@@ -86,7 +90,7 @@ func New(layout paths.Layout) *Controller {
 
 func (c *Controller) Status() Status {
 	c.mu.Lock()
-	status := Status{Running: c.session != nil, Count: c.count}
+	status := Status{Running: c.session != nil, Count: c.count + len(c.inFlight)}
 	useHistory := c.batch == nil && !status.Running && c.history != nil
 	c.mu.Unlock()
 	if useHistory {
@@ -105,13 +109,26 @@ func (c *Controller) Entries() []Entry {
 
 func (c *Controller) Preview() Preview {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	var active []*activeCapture
 	preview := Preview{Entries: []Entry{}}
 	if c.session != nil {
-		preview.Status = Status{Running: true, Count: c.recorded}
+		active = append(active, c.inFlight...)
+		preview.Status = Status{Running: true, Count: c.recorded + len(c.inFlight)}
 		for i := 0; i < min(c.count, 3); i++ {
 			preview.Entries = append(preview.Entries, c.entries[(c.next+maxEntries-1-i)%maxEntries].Entry)
 		}
+	}
+	c.mu.Unlock()
+	if len(active) > 0 {
+		now := time.Now()
+		merged := make([]Entry, 0, 3)
+		for i := len(active) - 1; i >= 0 && len(merged) < 3; i-- {
+			merged = append(merged, active[i].snapshotEntry(now))
+		}
+		for i := 0; i < len(preview.Entries) && len(merged) < 3; i++ {
+			merged = append(merged, preview.Entries[i])
+		}
+		preview.Entries = merged
 	}
 	return preview
 }
@@ -119,15 +136,30 @@ func (c *Controller) Preview() Preview {
 func (c *Controller) BatchEntries(id string) ([]Entry, bool) {
 	c.mu.Lock()
 	if c.history != nil && ((id != "" && (c.batch == nil || id != c.batch.ID)) ||
-		(id == "" && c.batch == nil && c.session == nil && c.count == 0)) {
+		(id == "" && c.batch == nil && c.session == nil && c.count == 0 && len(c.inFlight) == 0)) {
 		c.mu.Unlock()
 		return c.history.entries(id)
 	}
-	entries := make([]Entry, c.count)
-	for i := range entries {
-		entries[i] = c.entries[(c.next+maxEntries-1-i)%maxEntries].Entry
+	var active []*activeCapture
+	if c.session != nil && (id == "" || (c.batch != nil && id == c.batch.ID)) {
+		active = append(active, c.inFlight...)
+	}
+	completed := make([]Entry, c.count)
+	for i := range completed {
+		completed[i] = c.entries[(c.next+maxEntries-1-i)%maxEntries].Entry
 	}
 	c.mu.Unlock()
+	if len(active) == 0 {
+		return completed, true
+	}
+	now := time.Now()
+	entries := make([]Entry, 0, min(maxEntries, len(active)+len(completed)))
+	for i := len(active) - 1; i >= 0 && len(entries) < maxEntries; i-- {
+		entries = append(entries, active[i].snapshotEntry(now))
+	}
+	for i := 0; i < len(completed) && len(entries) < maxEntries; i++ {
+		entries = append(entries, completed[i])
+	}
 	return entries, true
 }
 
@@ -158,7 +190,19 @@ func (c *Controller) Record(id string) (Record, bool) {
 			return record, true
 		}
 	}
+	var live *activeCapture
+	if c.session != nil {
+		for _, active := range c.inFlight {
+			if active.id == id {
+				live = active
+				break
+			}
+		}
+	}
 	c.mu.Unlock()
+	if live != nil {
+		return live.snapshotRecord(time.Now()), true
+	}
 	if c.history != nil {
 		return c.history.record(id)
 	}
@@ -212,35 +256,83 @@ func (c *Controller) recordDetail(owner *session, entry Entry, detail *HTTPDetai
 	c.recordMediaDetail(owner, entry, detail, nil, nil)
 }
 
-func (c *Controller) recordMediaDetail(owner *session, entry Entry, detail *HTTPDetail, request, response *mediaSpool) string {
+func (c *Controller) currentGen() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.session == owner {
-		size := detail.size()
-		for c.count == maxEntries || c.detailBytes+size > captureDetailBudget {
-			oldest := (c.next + maxEntries - c.count) % maxEntries
-			c.detailBytes -= c.entries[oldest].HTTP.size()
-			c.entries[oldest] = Record{}
-			c.count--
-		}
-		entry.ID = rand.Text()
-		record := Record{Entry: entry, HTTP: detail, hasMedia: request != nil || response != nil}
-		c.entries[c.next] = record
-		if c.writer != nil {
-			select {
-			case c.writer.queue <- pendingRecord{record, request, response}:
-				request, response = nil, nil
-			default:
-				c.writer.dropped.Store(true)
-			}
-		}
-		c.next = (c.next + 1) % maxEntries
-		c.count++
-		c.recorded++
-		c.detailBytes += size
-	} else {
-		entry.ID = ""
+	return c.clearGen
+}
+
+func (c *Controller) recordMediaDetail(owner *session, entry Entry, detail *HTTPDetail, request, response *mediaSpool) string {
+	return c.recordMediaDetailWithID(owner, "", entry, detail, request, response)
+}
+
+func (c *Controller) recordActiveDetail(active *activeCapture, entry Entry, detail *HTTPDetail, request, response *mediaSpool) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if active.id != "" {
+		c.removeInFlightLocked(active.id)
 	}
+	if c.session == active.owner && active.gen == c.clearGen {
+		return c.storeRecordLocked(active.id, entry, detail, request, response)
+	}
+	request.discard()
+	response.discard()
+	return ""
+}
+
+func (c *Controller) recordMediaDetailWithID(owner *session, id string, entry Entry, detail *HTTPDetail, request, response *mediaSpool) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != "" {
+		c.removeInFlightLocked(id)
+	}
+	if c.session == owner {
+		return c.storeRecordLocked(id, entry, detail, request, response)
+	}
+	request.discard()
+	response.discard()
+	return ""
+}
+
+func (c *Controller) storeRecordLocked(id string, entry Entry, detail *HTTPDetail, request, response *mediaSpool) string {
+	size := detail.size()
+	for c.count == maxEntries || (c.count > 0 && c.detailBytes+size > captureDetailBudget) {
+		oldest := (c.next + maxEntries - c.count) % maxEntries
+		c.detailBytes -= c.entries[oldest].HTTP.size()
+		c.entries[oldest] = Record{}
+		c.count--
+	}
+	if id == "" {
+		id = rand.Text()
+	}
+	entry.ID = id
+	entry.Streaming = false
+	entry.MatchHint = ""
+	record := Record{Entry: entry, HTTP: detail, hasMedia: request != nil || response != nil}
+	memRecord := record
+	if size > captureDetailBudget && detail != nil {
+		trimmed := &HTTPDetail{
+			URL:          detail.URL,
+			URLTruncated: detail.URLTruncated,
+			Request:      CapturedMessage{Headers: detail.Request.Headers, HeadersTruncated: detail.Request.HeadersTruncated, Body: CapturedBody{Format: detail.Request.Body.Format, Size: detail.Request.Body.Size, Truncated: true}},
+			Response:     CapturedMessage{Headers: detail.Response.Headers, HeadersTruncated: detail.Response.HeadersTruncated, Body: CapturedBody{Format: detail.Response.Body.Format, Size: detail.Response.Body.Size, Truncated: true}},
+		}
+		memRecord.HTTP = trimmed
+		size = min(trimmed.size(), captureDetailBudget)
+	}
+	c.entries[c.next] = memRecord
+	if c.writer != nil {
+		select {
+		case c.writer.queue <- pendingRecord{record, request, response}:
+			request, response = nil, nil
+		default:
+			c.writer.dropped.Store(true)
+		}
+	}
+	c.next = (c.next + 1) % maxEntries
+	c.count++
+	c.recorded++
+	c.detailBytes += size
 	request.discard()
 	response.discard()
 	return entry.ID
@@ -294,7 +386,7 @@ func (c *Controller) ReplaceRules(rules []Rule) error {
 	for i, rule := range compiled {
 		normalized[i] = rule.Rule
 	}
-	content, err := json.Marshal(normalized)
+	content, err := json.Marshal(normalized, json.Deterministic(true))
 	if err != nil || len(content) > MaxRulesBytes {
 		return errors.New("重写规则超过大小限制")
 	}
@@ -418,6 +510,14 @@ func (c *Controller) Stop() {
 }
 
 func (c *Controller) finishBatchLocked() {
+	if len(c.inFlight) > 0 {
+		now := time.Now()
+		for _, active := range c.inFlight {
+			rec := active.finalizeOnStop(now)
+			c.storeRecordLocked(rec.ID, rec.Entry, rec.HTTP, nil, nil)
+		}
+		c.inFlight = nil
+	}
 	if c.writer != nil {
 		c.writer.stop()
 		c.writer = nil
@@ -426,6 +526,8 @@ func (c *Controller) finishBatchLocked() {
 }
 
 func (c *Controller) clearLocked() {
+	c.clearGen++
 	c.entries, c.count, c.next, c.detailBytes = [maxEntries]Record{}, 0, 0, 0
+	c.inFlight = nil
 	c.recorded = 0
 }

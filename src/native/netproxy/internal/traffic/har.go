@@ -3,7 +3,7 @@ package traffic
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -100,6 +100,7 @@ type harMetadata struct {
 	RequestGRPC               *GRPCDetail       `json:"request_grpc,omitempty"`
 	ResponseGRPC              *GRPCDetail       `json:"response_grpc,omitempty"`
 	WebSocket                 *WebSocketDetail  `json:"websocket,omitempty"`
+	SSE                       *SSEDetail        `json:"sse,omitempty"`
 }
 
 type harEntry struct {
@@ -154,6 +155,12 @@ func (c *Controller) PrepareHARExport(filter HARFilter) (*HARExport, error) {
 		for i := range c.count {
 			export.live = append(export.live, c.entries[(c.next+maxEntries-c.count+i)%maxEntries])
 		}
+		if c.session != nil {
+			now := time.Now()
+			for _, active := range c.inFlight {
+				export.live = append(export.live, active.snapshotRecord(now))
+			}
+		}
 	}
 	for i := len(history.batches) - 1; i >= 0; i-- {
 		batch := history.batches[i]
@@ -169,7 +176,8 @@ func (c *Controller) PrepareHARExport(filter HARFilter) (*HARExport, error) {
 	return export, nil
 }
 
-func (f HARFilter) matches(entry Entry) bool {
+func (f HARFilter) matchesRecord(record Record) bool {
+	entry := record.Entry
 	if f.Host != "" && historyHost(entry.Host) != f.Host ||
 		f.Method != "" && entry.Method != f.Method || f.StatusClass != 0 && entry.Status/100 != f.StatusClass ||
 		f.Rewritten && !entry.Rewritten {
@@ -201,12 +209,8 @@ func (f HARFilter) matches(entry Entry) bool {
 		(entry.Exit == nil || !slices.ContainsFunc(entry.Exit.Chain, func(h ExitHop) bool { return h.Tag == f.Outbound })) {
 		return false
 	}
-	host := strings.ToLower(entry.Host + entry.Target)
-	scheme := "http://"
-	if entry.TLS == "decrypted" {
-		scheme = "https://"
-	}
-	return f.Query == "" || strings.Contains(host, f.Query) || strings.Contains(scheme+host, f.Query)
+	matched, _ := recordMatchesQuery(record, f.Query)
+	return matched
 }
 
 func (e *HARExport) Write(ctx context.Context, w io.Writer) error {
@@ -216,7 +220,7 @@ func (e *HARExport) Write(ctx context.Context, w io.Writer) error {
 	seen := make(map[string]bool, len(e.live))
 	first := true
 	write := func(record Record) error {
-		if !e.filter.matches(record.Entry) || e.filter.ResponseTypes != 0 && !e.filter.ResponseTypes.matches(responseBodyType(record)) {
+		if !e.filter.matchesRecord(record) || e.filter.ResponseTypes != 0 && !e.filter.ResponseTypes.matches(responseBodyType(record)) {
 			return nil
 		}
 		if !first {
@@ -295,7 +299,7 @@ func (e *HARExport) writeRecord(w io.Writer, record Record) error {
 			Protocol: record.Protocol, Sequence: record.Sequence, CAStores: record.CAStores,
 			RequestTrailers: harPairs(detail.Request.Trailers), ResponseTrailers: harPairs(detail.Response.Trailers),
 			RequestTrailersTruncated: detail.Request.TrailersTruncated, ResponseTrailersTruncated: detail.Response.TrailersTruncated,
-			RequestGRPC: detail.Request.GRPC, ResponseGRPC: detail.Response.GRPC, WebSocket: detail.WebSocket}}
+			RequestGRPC: detail.Request.GRPC, ResponseGRPC: detail.Response.GRPC, WebSocket: detail.WebSocket, SSE: detail.SSE}}
 	req := harRequest{Method: record.Method, URL: detail.URL, HTTPVersion: version, Cookies: []harPair{},
 		Headers: harPairs(detail.Request.Headers), Query: query, HeadersSize: -1, BodySize: detail.Request.Body.Size}
 	res := harResponse{Status: record.Status, StatusText: http.StatusText(record.Status), HTTPVersion: version,
@@ -340,7 +344,7 @@ func harPairs(headers http.Header) []harPair {
 }
 
 func harObject(w io.Writer, object any, tail func() error) error {
-	data, err := json.Marshal(object)
+	data, err := json.Marshal(object, json.Deterministic(true))
 	if err != nil {
 		return err
 	}

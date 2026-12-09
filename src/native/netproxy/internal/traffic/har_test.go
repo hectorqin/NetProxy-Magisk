@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
@@ -32,7 +32,11 @@ func TestHARRoundTrip(t *testing.T) {
 	if err := export.Write(ctx, &result); err != nil {
 		t.Fatal(err)
 	}
-	var archive struct{ Log struct{ Entries []harEntry } }
+	var archive struct {
+		Log struct {
+			Entries []harEntry `json:"entries"`
+		} `json:"log"`
+	}
 	if err := json.Unmarshal(result.Bytes(), &archive); err != nil || len(archive.Log.Entries) != 1 {
 		t.Fatalf("invalid HAR: %v (%s)", err, result.Bytes())
 	}

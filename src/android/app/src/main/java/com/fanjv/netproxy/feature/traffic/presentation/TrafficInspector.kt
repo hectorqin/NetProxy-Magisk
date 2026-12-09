@@ -81,11 +81,14 @@ import com.fanjv.netproxy.feature.traffic.data.CapturedBody
 import com.fanjv.netproxy.feature.traffic.data.CapturedHttp
 import com.fanjv.netproxy.feature.traffic.data.GrpcDetail
 import com.fanjv.netproxy.feature.traffic.data.ProtoField
+import com.fanjv.netproxy.feature.traffic.data.SseDetail
+import com.fanjv.netproxy.feature.traffic.data.SseEvent
 import com.fanjv.netproxy.feature.traffic.data.WebSocketFrame
 import com.fanjv.netproxy.feature.traffic.data.RewriteMatch
 import com.fanjv.netproxy.navigation.LocalNavigator
 import com.fanjv.netproxy.navigation.Route
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
@@ -120,13 +123,21 @@ internal fun TrafficInspectorScreen(id: String, viewModel: TrafficViewModel) {
             else if (state.records.value == null) viewModel.refresh()
         }
     }
+    LaunchedEffect(id, isCurrentInspector, record?.streaming, state.status.value?.running) {
+        if (isCurrentInspector && record?.streaming == true && state.status.value?.running == true) {
+            while (true) {
+                delay(1500)
+                viewModel.refreshOpenRecord(id)
+            }
+        }
+    }
     val copyUrl = stringResource(R.string.traffic_copy_field, stringResource(R.string.traffic_full_url))
     val copyCurl = stringResource(R.string.traffic_copy_curl)
     val canEditReplay = detail != null && detail.websocket == null &&
         (detail.url.startsWith("http://") || detail.url.startsWith("https://"))
     val completeRequest = detail?.let {
-        !it.urlTruncated && !it.request.headersTruncated && !it.request.body.truncated &&
-            it.request.trailers.isEmpty() && !it.request.trailersTruncated
+        record?.streaming != true && !it.urlTruncated && !it.request.headersTruncated &&
+            !it.request.body.truncated && it.request.trailers.isEmpty() && !it.request.trailersTruncated
     } == true
     val sendReplay: (CaptureReplayEdit?) -> Unit = { edit ->
         if (!sendingReplay) {
@@ -172,7 +183,9 @@ internal fun TrafficInspectorScreen(id: String, viewModel: TrafficViewModel) {
             detail?.let { copyCapture(context, copyUrl, it.url) }
         },
         TopBarMenuAction(copyCurl, canEditReplay, icon = Icons.Rounded.Code) {
-            detail?.let { copyCapture(context, copyCurl, asCurl(record?.method.orEmpty(), it)) }
+            detail?.let {
+                copyCapture(context, copyCurl, asCurl(record?.method.orEmpty(), it, record?.protocol, record?.streaming == true))
+            }
         },
     ) + archiveActions, stringResource(R.string.more_options)) { menu ->
         TrafficFrame(R.string.traffic_record_detail, record?.host.orEmpty(), actions = { menu() }) { padding ->
@@ -189,7 +202,10 @@ internal fun TrafficInspectorScreen(id: String, viewModel: TrafficViewModel) {
                         AppDialogButton(stringResource(R.string.traffic_replay_edit), {
                             replayFailure = null
                             editingReplay = true
-                        }, Modifier.weight(1f), enabled = !sendingReplay)
+                        }, Modifier.weight(1f), enabled = !sendingReplay && !record.streaming)
+                        InspectAction(Icons.Rounded.Code, copyCurl) {
+                            copyCapture(context, copyCurl, asCurl(record.method, detail, record.protocol, record.streaming))
+                        }
                     }
                     if (sendingReplay) InfiniteProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
                     replayFailure?.let { TrafficErrorText(it, R.string.traffic_replay_failed) }
@@ -213,6 +229,22 @@ internal fun TrafficInspectorScreen(id: String, viewModel: TrafficViewModel) {
                     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (tab == 0) {
+                            detail?.sse?.let { sse ->
+                                item {
+                                    InspectCard {
+                                        Text("${stringResource(R.string.traffic_sse_events)} · ${sse.events.size}",
+                                            style = MiuixTheme.textStyles.subtitle)
+                                        if (sse.commentCount > 0) {
+                                            InspectRow(stringResource(R.string.traffic_sse_comments), sse.commentCount.toString())
+                                        }
+                                        if (sse.events.isEmpty()) {
+                                            Text(stringResource(R.string.traffic_sse_empty), style = MiuixTheme.textStyles.body2)
+                                        }
+                                        if (sse.truncated) TruncatedNotice()
+                                    }
+                                }
+                                items(sse.events.size) { index -> SseEventItem(sse.events[index]) }
+                            }
                             detail?.websocket?.let { websocket ->
                                 if (websocket.messages.isNotEmpty() || websocket.messagesTruncated) {
                                     item {
@@ -242,6 +274,7 @@ internal fun TrafficInspectorScreen(id: String, viewModel: TrafficViewModel) {
                             } }
                             item {
                                 InspectCard {
+                                    if (record.streaming) StatusBadge(stringResource(R.string.traffic_streaming))
                                     InspectRow(stringResource(R.string.traffic_method), record.method)
                                     InspectRow(stringResource(R.string.traffic_http_status), record.status.takeIf { it > 0 }?.toString() ?: "—")
                                     InspectRow(stringResource(R.string.traffic_time), record.time)
@@ -454,13 +487,30 @@ private fun InspectorTabs(tabs: List<String>, selected: Int, select: (Int) -> Un
 }
 
 @Composable
+private fun SseEventItem(event: SseEvent) {
+    InspectCard {
+        val name = event.event ?: "message"
+        val timing = event.offsetMs?.let { "+$it ms · " }.orEmpty()
+        InspectRow("#${event.index} · $name", "$timing${event.size} B")
+        event.id?.takeIf { it.isNotEmpty() }?.let { InspectRow("id", it, monospace = true) }
+        event.retry?.let { InspectRow("retry", "$it ms") }
+        event.data?.takeIf { it.isNotEmpty() }?.let { raw ->
+            val formatted = remember(raw) { displayBody(raw, "application/json") }
+            CodeText(formatted, highlight = formatted != raw || isJsonBody("application/json") && raw.trimStart().let { it.startsWith("{") || it.startsWith("[") })
+        }
+        if (event.truncated) TruncatedNotice()
+    }
+}
+
+@Composable
 private fun WebSocketItem(frame: WebSocketFrame) {
     InspectCard {
         val direction = stringResource(if (frame.direction == "send") R.string.traffic_ws_sent else R.string.traffic_ws_received)
         val compressed = if (frame.compressed) " · " + stringResource(R.string.traffic_compressed) else ""
         InspectRow(direction, "0x${frame.opcode.toString(16)} · ${frame.size} B$compressed")
         frame.closeCode?.let { InspectRow(stringResource(R.string.traffic_ws_close_code), it.toString()) }
-        frame.text?.let { CodeText(it) }
+        if (frame.fields.isNotEmpty()) ProtoFields(frame.fields)
+        frame.text?.let { CodeText(it) } ?: frame.preview?.let { CodeText(it) }
         if (frame.truncated) TruncatedNotice()
     }
 }
@@ -468,7 +518,12 @@ private fun WebSocketItem(frame: WebSocketFrame) {
 @Composable
 private fun GrpcCard(grpc: GrpcDetail) {
     InspectCard {
-        Text("gRPC · Protobuf", style = MiuixTheme.textStyles.subtitle)
+        val title = when (grpc.protocol) {
+            "protobuf" -> "Protobuf"
+            "grpc-web" -> "gRPC-Web · Protobuf"
+            else -> "gRPC · Protobuf"
+        }
+        Text(title, style = MiuixTheme.textStyles.subtitle)
         grpc.status?.let { InspectRow("grpc-status", it) }
         grpc.message?.let { InspectRow("grpc-message", it) }
         grpc.messages.forEachIndexed { index, message ->

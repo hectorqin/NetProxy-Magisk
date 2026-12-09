@@ -12,7 +12,7 @@
     <string name="traffic_rules_summary">Управление скриптами запросов и ответов</string>
     <string name="traffic_https_active">Расшифровка HTTPS включена</string>
     <string name="traffic_https_inactive">Расшифровка HTTPS выключена</string>
-    <string name="traffic_search">Поиск по хосту или URL</string>
+    <string name="traffic_search">Поиск по URL, заголовкам, телу и кадрам</string>
     <string name="traffic_no_matches">Нет сеансов, подходящих под фильтры</string>
     <string name="traffic_filter_all">Все</string>
     <string name="traffic_domain_filter">Домен</string>
@@ -64,6 +64,7 @@
     <string name="traffic_tls_failed">Ошибка рукопожатия</string>
     <string name="traffic_certificate_rejected">Клиент отклонил сертификат TLS</string>
     <string name="traffic_ca_untrusted">Клиент не доверяет центру сертификации</string>
+    <string name="traffic_ech_required">Клиент потребовал зашифрованный TLS ClientHello (ECH)</string>
     <string name="traffic_ca_user_store">ЦС в хранилище пользователя Android</string>
     <string name="traffic_ca_system_store">ЦС в системном хранилище (пространство init)</string>
     <string name="traffic_ca_store_present">Найден</string>
@@ -977,4 +978,15 @@
     <string name="traffic_bypass_app">Приложение: %1$s · Пользователь Android: %2$d</string>
     <string name="traffic_bypass_created">Добавлено: %1$s</string>
     <string name="traffic_bypass_unknown">Не записано</string>
+    <string name="traffic_streaming">Поток</string>
+    <string name="traffic_sse_events">Поток событий SSE</string>
+    <string name="traffic_sse_comments">Комментарии и пульс</string>
+    <string name="traffic_sse_empty">События SSE ещё не получены.</string>
+    <string name="traffic_match_request_header">Заголовок запр.</string>
+    <string name="traffic_match_response_header">Заголовок отв.</string>
+    <string name="traffic_match_request_body">Тело запр.</string>
+    <string name="traffic_match_response_body">Тело отв.</string>
+    <string name="traffic_match_protobuf">Protobuf</string>
+    <string name="traffic_match_websocket">WebSocket</string>
+    <string name="traffic_match_sse">SSE</string>
 </resources>

@@ -21,7 +21,7 @@
 ## 核心契约
 
 - `netproxyctl` 是仓库唯一 Go 可执行文件；CLI 与模块 HTTP API 直接复用同一领域函数，Android 仅通过模块 HTTPS API 调用业务，当前终端 WebUI 仍调用 CLI。模块生命周期使用同一二进制的隐藏 `__internal` 入口。
-- `__internal` 只允许 `boot` 与 `worker start|stop|run` 这类进程生命周期入口。Catalog、节点、订阅、配置、eBPF、Service API 和服务操作必须由公共命令直接调用 Go 领域处理器，不得重新建立内部命令转发层。
+- `__internal` 只允许 `boot`、`google-firewall` 与 `worker start|stop|run` 这类平台或进程生命周期入口。Catalog、节点、订阅、配置、eBPF、Service API 和服务操作必须由公共命令直接调用 Go 领域处理器，不得重新建立内部命令转发层。
 - Google 联网兼容在冷启动或成功热激活后执行一次，不依赖代理自启或管理器。热激活只在新目录切换并释放安装锁后从后台调用，失败不影响安装，不在回滚、代理启停或重载时执行。红魔等只按完整规格删除 `zte_fw_gms` 精确 UID 规则；ColorOS 16 只处理已确认的厂商 BPF 程序绑定表、系统标记的自动限制和目标应用独占 UID。保留手动策略、不清空链表、不改共享规则或 DNS。
 - 机器接口固定使用 `schema=1` JSON。stdout 只能包含结果 JSON，日志与诊断写 stderr；字段、错误码或状态语义变化必须同步检查 Shell、Go、Android、WebUI 和测试。
 - Native 运行日志固定为 `[timestamp] [LEVEL] [component] [event] [result] [error_code] message`，成功或无错误码时写 `-`；消息必须在落盘前统一脱敏和限长。`logs show service` 的 `entries` 是 Android 展示事实源，不得回退到旧文本猜测。`logs show core` 保持 sing-box 文本，由客户端使用独立解析逻辑。
@@ -52,7 +52,7 @@
 ## 命令入口与脚本布局
 
 - `src/module/netproxyctl` 只负责定位 `bin/netproxyctl`；公共实现位于 `src/native/netproxy/cmd/netproxyctl`。Shell 不再保留公共命令 dispatcher。
-- 命令组权威清单：`service catalog node sub mode network app ebpf config logs api`。新增命令组必须同时更新 Go CLI、Android `ModuleApiClient`、WebUI 命令表与传输判断和契约测试。
+- 命令组权威清单：`service catalog node policy sub mode network app ebpf config logs api`。新增命令组必须同时更新 Go CLI、Android `ModuleApiClient`、WebUI 命令表与传输判断和契约测试。
 - `scripts/` 不承载运行时业务；配置、Catalog、状态和 Service API 业务统一由 Go 实现。
 - 根目录 `service.sh` 负责模块开机桥接；运行时配置、节点切换、订阅事务和调度由 Go 负责。
 - Go Worker 负责 Android 网络变化采集、Wi-Fi 状态读取和策略评估。
@@ -123,7 +123,7 @@ src/module/service.sh
 - Miuix Nav 是页面导航状态唯一所有者。主分页动画必须从真实当前页开始，禁止通过临时目标页制造过渡。
 - 主分页底部导航由 `MainBottomBar` 单一实现统一承载；主题偏好不改变其结构或布局形态。
 - 模块 HTTPS 可连接性与身份由应用入口统一检查；未确认可用时不启动模块页面读取，仅保留仪表盘与设置导航。动态分页按目的地身份恢复，不沿用旧页码。受限页面保留标题和返回键，读取失败与真实空内容必须区分，并在 Scaffold 实际内容区居中展示；权限变化不得取消已开始的写事务或丢弃编辑草稿。
-- 管理器由 Android 原生资源自动匹配中文、英语和俄语，英文是默认资源；界面文案放入字符串资源，不自行保存或强制覆盖系统语言。补全与校验逻辑不得依据翻译后的文本判断类型或错误分类。
+- 管理器由 Android 原生资源自动匹配中文、英语、俄语和葡萄牙语（巴西），英文是默认资源；界面文案放入字符串资源，不自行保存或强制覆盖系统语言。补全与校验逻辑不得依据翻译后的文本判断类型或错误分类。
 - 路由规则表单保留 proxy/direct/block 本地规则集快捷项；指定策略组的单条件规则保存到原生 route.rules。可识别的默认优先级在全局模式、DNS 接管及本地快捷规则之后、内置站点分流之前，不依赖广告规则集的名字或顺序；其他配置由用户按原生执行顺序明确选择插入位置。位置只对对应读取 revision 有效，冲突后不得沿用旧索引或自动重试。多条件、logical、invert 和其他原生字段保留原样，不维护独立规则数据库。
 - 默认 DNS 引用本地规则集时使用原生 `evaluate` / `match_response`，不能直接按旧式地址过滤引用；否则添加有效 IP 规则会触发内核弃用检查并使正在重载的核心退出。不得使用 `ENABLE_DEPRECATED_*` 绕过。
 - 路由规则按匹配条件分组展示，以配置文档和文档内索引共同定位条目；分组不改变规则执行顺序。打开编辑弹窗时核对列表读取的 revision，避免配置变更后编辑到复用同一索引的其他条目；不能未经原子事务跨文件迁移规则。
@@ -405,7 +405,7 @@ Go 生命周期控制器只将 `runtime/config.json` 传给核心。该只读文
 
 `netproxyctl __internal` 只供模块生命周期内部使用。终端 WebUI 只能调用公开命令组；Android 只能调用模块 API，以免形成两套公共契约。
 
-`api traffic` 通过钉扎 HTTPS 控制 Worker 内的全局透明抓包，不新增 TCP 监听或后台进程。启用时才向生成的 `runtime/config.json` 投影私有 Unix 套接字。sing-box 对 `netproxy-in` 的 TCP 连接先以原入站元数据执行既有路由并拨号，再交给 Worker；套接字不可用时按原路径透传。HTTPS 解密默认关闭且按主机匹配，使用独立于管理 API 的调试 CA；系统信任也须单独启用。抓包记录只保留在内存，不进入日志、诊断或遥测；持久化开关、重写规则、HTTPS 策略与 CA，不导出 CA 私钥。
+`api traffic` 通过钉扎 HTTPS 控制 Worker 内的全局透明抓包，不新增 TCP 监听或后台进程。启用时才向生成的 `runtime/config.json` 投影私有 Unix 套接字。sing-box 对 `netproxy-in` 的 TCP 连接先以原入站元数据执行既有路由并拨号，再交给 Worker；套接字不可用时按原路径透传。HTTPS 解密默认关闭，开启后默认匹配 `*` 并支持排除名单与按应用范围，使用独立于管理 API 的调试 CA；系统信任也须单独启用。抓包记录、结构化协议详情与有界媒体按批次保存在仅 Root 可读的本地数据目录并支持流式连接实时查看，不进入日志、诊断或遥测；持久化开关、应用范围、重写规则、交互断点、HTTPS 策略与跳过名单及 CA，不导出 CA 私钥。
 
 ## 客户端边界
 

@@ -3,7 +3,7 @@ package traffic
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -189,7 +189,7 @@ func (c *Controller) ReplaceBreakpoints(config BreakpointConfig) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(config)
+	data, err := json.Marshal(config, json.Deterministic(true))
 	if err != nil || len(data) > MaxRulesBytes {
 		return errors.New("断点规则超过大小限制")
 	}

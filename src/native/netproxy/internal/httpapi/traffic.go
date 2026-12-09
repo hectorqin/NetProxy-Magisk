@@ -84,8 +84,8 @@ func (s *Server) registerTraffic() {
 		}
 		return contract.Success("traffic.response_types", "抓包响应体类型统计", types), nil
 	})
-	s.route("GET "+trafficRoute+"page", 10*time.Second, false, func(_ context.Context, r *http.Request) (contract.Result, error) {
-		query, err := resourceQuery(r, "batch", "limit", "before", "after", "since", "host", "response_types")
+	s.route("GET "+trafficRoute+"page", 10*time.Second, false, func(ctx context.Context, r *http.Request) (contract.Result, error) {
+		query, err := resourceQuery(r, "batch", "limit", "before", "after", "since", "host", "response_types", "query")
 		if err != nil {
 			return contract.Result{}, err
 		}
@@ -93,7 +93,14 @@ func (s *Server) registerTraffic() {
 		if !ok || query.Has("response_types") && types == 0 {
 			return contract.Result{}, invalid("响应体类型（response_types）无效")
 		}
-		request := traffic.PageRequest{Batch: query.Get("batch"), Host: query.Get("host"), Limit: 50, ResponseTypes: types}
+		search := query.Get("query")
+		if len(search) > traffic.MaxSearchQueryBytes {
+			return contract.Result{}, invalid("抓包搜索关键词过长")
+		}
+		request := traffic.PageRequest{
+			Batch: query.Get("batch"), Host: query.Get("host"), Query: search,
+			Limit: 50, ResponseTypes: types,
+		}
 		if query.Has("batch") && !traffic.ValidRecordID(request.Batch) {
 			return contract.Result{}, invalid("抓包批次 ID 无效")
 		}
@@ -117,7 +124,10 @@ func (s *Server) registerTraffic() {
 				request.Since, request.Incremental = cursor, true
 			}
 		}
-		page, ok := s.traffic.HistoryPage(request)
+		page, ok, err := s.traffic.HistoryPageContext(ctx, request)
+		if err != nil {
+			return contract.Result{}, err
+		}
 		if !ok {
 			return contract.Result{}, captureBatchNotFound()
 		}

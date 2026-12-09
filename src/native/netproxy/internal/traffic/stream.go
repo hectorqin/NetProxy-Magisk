@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"runtime"
@@ -19,6 +20,9 @@ import (
 )
 
 var errBridge = errors.New("无效的透明抓包连接")
+
+// Worker 将 stderr 绑定到 worker-crash.log，静默客户端 TLS 警报和连接前序断开以免污染崩溃日志。
+var quietHTTPLog = log.New(io.Discard, "", 0)
 
 type flow struct {
 	Destination     string `json:"destination"`
@@ -227,6 +231,7 @@ func (s *session) serveHTTPStream(client net.Conn, done <-chan struct{}, upstrea
 	defer transport.CloseIdleConnections()
 	server := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return s.ctx },
+		ErrorLog:          quietHTTPLog,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
 		WriteTimeout: 2 * time.Minute, MaxHeaderBytes: 32 << 10,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +308,7 @@ func (s *session) serveH2(client net.Conn, upstream net.Conn, metadata flow, hos
 	var sequence atomic.Uint64
 	server := http2.Server{MaxConcurrentStreams: 16, IdleTimeout: time.Minute, MaxReadFrameSize: 16 << 10}
 	server.ServeConn(client, &http2.ServeConnOpts{
-		Context: s.ctx, BaseConfig: &http.Server{MaxHeaderBytes: 32 << 10},
+		Context: s.ctx, BaseConfig: &http.Server{MaxHeaderBytes: 32 << 10, ErrorLog: quietHTTPLog},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			seq := sequence.Add(1)
 			now := time.Now()

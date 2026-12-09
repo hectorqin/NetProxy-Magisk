@@ -12,7 +12,7 @@
     <string name="traffic_rules_summary">管理请求与响应脚本</string>
     <string name="traffic_https_active">HTTPS 解密已开启</string>
     <string name="traffic_https_inactive">HTTPS 解密已关闭</string>
-    <string name="traffic_search">搜索主机或 URL</string>
+    <string name="traffic_search">搜索 URL、头字段、正文或帧内容</string>
     <string name="traffic_no_matches">没有符合筛选条件的会话</string>
     <string name="traffic_filter_all">全部</string>
     <string name="traffic_domain_filter">域名</string>
@@ -64,6 +64,7 @@
     <string name="traffic_tls_failed">握手失败</string>
     <string name="traffic_certificate_rejected">客户端拒绝 TLS 证书</string>
     <string name="traffic_ca_untrusted">客户端不信任证书颁发机构</string>
+    <string name="traffic_ech_required">客户端要求 TLS 加密握手（ECH）</string>
     <string name="traffic_ca_user_store">Android 用户证书库中的 CA</string>
     <string name="traffic_ca_system_store">系统证书库中的 CA（init 命名空间）</string>
     <string name="traffic_ca_store_present">已找到</string>
@@ -1004,4 +1005,15 @@
     <string name="traffic_bypass_app">应用：%1$s · Android 用户：%2$d</string>
     <string name="traffic_bypass_created">添加时间：%1$s</string>
     <string name="traffic_bypass_unknown">未记录</string>
+    <string name="traffic_streaming">流式传输中</string>
+    <string name="traffic_sse_events">SSE 事件流</string>
+    <string name="traffic_sse_comments">心跳与注释行</string>
+    <string name="traffic_sse_empty">尚未收到已提交的 SSE 事件。</string>
+    <string name="traffic_match_request_header">请求头匹配</string>
+    <string name="traffic_match_response_header">响应头匹配</string>
+    <string name="traffic_match_request_body">请求体匹配</string>
+    <string name="traffic_match_response_body">响应体匹配</string>
+    <string name="traffic_match_protobuf">Protobuf 匹配</string>
+    <string name="traffic_match_websocket">WebSocket 匹配</string>
+    <string name="traffic_match_sse">SSE 匹配</string>
 </resources>

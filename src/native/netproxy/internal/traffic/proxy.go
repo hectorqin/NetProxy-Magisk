@@ -26,10 +26,14 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 	}
 	var ctx context.Context
 	var cancel context.CancelFunc
+	var idleTimer *time.Timer
 	if isWebSocket {
 		ctx, cancel = context.WithCancel(r.Context())
 	} else {
-		ctx, cancel = context.WithTimeout(r.Context(), 2*time.Minute+s.breakpointBudget())
+		idleWindow := 2*time.Minute + s.breakpointBudget()
+		ctx, cancel = context.WithCancel(r.Context())
+		idleTimer = time.AfterFunc(idleWindow, cancel)
+		defer idleTimer.Stop()
 	}
 	defer cancel()
 	url := *r.URL
@@ -72,10 +76,15 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 	var capturedRequest *captureReader
 	if r.Body != nil && r.Body != http.NoBody {
 		capturedRequest = &captureReader{ReadCloser: r.Body}
-		capturedRequest.body.initMedia(requestHeaders, media)
+		capturedRequest.body.initMediaAt(requestHeaders, media, now)
 		request.Body = capturedRequest
 	}
-	capturedResponse := &captureWriter{ResponseWriter: w, message: &detail.Response, head: r.Method == http.MethodHead, factory: media}
+	capturedResponse := &captureWriter{
+		ResponseWriter: w, message: &detail.Response, head: r.Method == http.MethodHead,
+		startedAt: now, factory: media,
+	}
+	active := newActiveCapture(s, now, entry, detail.URL, detail.URLTruncated,
+		detail.Request, requestHeaders, r.ContentLength, capturedRequest, capturedResponse.head)
 	w = capturedResponse
 	streamDone := make(chan struct{})
 	defer close(streamDone)
@@ -83,14 +92,12 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 		var requestMedia *mediaSpool
 		if capturedRequest != nil {
 			requestMedia = capturedRequest.body.finishMedia()
-			detail.Request.setBody(capturedRequest.body.body(requestHeaders, r.ContentLength,
-				r.ContentLength < 0 && !capturedRequest.eof.Load()))
+			reqIncomplete := r.ContentLength < 0 && !capturedRequest.eof.Load()
+			detail.Request.setBody(capturedRequest.body.body(requestHeaders, r.ContentLength, reqIncomplete))
 			if isH2 && capturedRequest.eof.Load() {
 				detail.Request.setTrailers(r.Trailer)
 			}
-			if isH2 {
-				detail.Request.setGRPC(&capturedRequest.body)
-			}
+			detail.Request.setGRPC(&capturedRequest.body, reqIncomplete)
 		} else {
 			detail.Request.setBody((&bodyCapture{}).body(requestHeaders, 0, false))
 		}
@@ -99,9 +106,14 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 		if !capturedResponse.head && entry.Status >= 200 && entry.Status != http.StatusNoContent && entry.Status != http.StatusNotModified {
 			responseLength, _ = strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
 		}
+		if detail.WebSocket == nil && !capturedResponse.head && entry.Status >= 200 &&
+			entry.Status != http.StatusNoContent && entry.Status != http.StatusNotModified {
+			detail.Response.setGRPC(&capturedResponse.body, capturedResponse.failed)
+			detail.setSSE(&capturedResponse.body, capturedResponse.failed)
+		}
 		detail.Response.setBody(capturedResponse.body.body(w.Header(), responseLength, capturedResponse.failed))
 		entry.DurationMS = time.Since(now).Milliseconds()
-		s.controller.recordMediaDetail(s, entry, detail, requestMedia, responseMedia)
+		s.controller.recordActiveDetail(active, entry, detail, requestMedia, responseMedia)
 	}()
 	request.RequestURI = ""
 	request.Host = request.URL.Host
@@ -228,6 +240,10 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 			}
 		}
 	}
+	if isH2 && isStreamingGRPC(requestHeaders) {
+		active.updateAudit(entry, detail.Rewrites, detail.Breakpoints)
+		s.controller.registerInFlight(s, active)
+	}
 	response, err := transport.RoundTrip(request)
 	if err != nil {
 		if routeAudit != nil {
@@ -250,7 +266,7 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 	if isWebSocket && response.StatusCode == http.StatusSwitchingProtocols && webSocketUpgrade(response.Header) {
 		entry.Status = response.StatusCode
 		if upstream, ok := response.Body.(io.ReadWriteCloser); ok {
-			s.captureWebSocket(capturedResponse.ResponseWriter, response, upstream, detail)
+			s.captureWebSocket(capturedResponse.ResponseWriter, response, upstream, entry, detail, active)
 		} else {
 			entry.Status = http.StatusBadGateway
 			http.Error(w, "Invalid upstream WebSocket", entry.Status)
@@ -298,22 +314,44 @@ func (s *session) proxyHTTP(w http.ResponseWriter, r *http.Request, now time.Tim
 	for name, values := range response.Header {
 		w.Header()[name] = values
 	}
+	isStreamFlush := sseContentType(response.Header) || isStreamingGRPC(response.Header)
+	trackInFlight := isStreamFlush || response.ContentLength < 0 || response.ContentLength > captureBodyLimit
+	if !capturedResponse.head && trackInFlight && response.StatusCode >= 200 &&
+		response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotModified {
+		capturedResponse.onHeader = func(status int, hdr http.Header) {
+			active.updateAudit(entry, detail.Rewrites, detail.Breakpoints)
+			active.setResponse(status, hdr, response.ContentLength, &capturedResponse.body)
+			s.controller.registerInFlight(s, active)
+		}
+	}
 	w.WriteHeader(response.StatusCode)
-	if isH2 && grpcContentType(response.Header) {
+	if isStreamFlush {
 		flusher := http.NewResponseController(capturedResponse.ResponseWriter)
 		_ = flusher.Flush()
-		_, err = io.Copy(flushWriter{w, flusher}, response.Body)
+		_, err = io.Copy(flushWriter{
+			Writer:             w,
+			ResponseController: flusher,
+			idleTimer:          idleTimer,
+			extendWrite:        !isH2,
+		}, response.Body)
 	} else {
 		_, err = io.Copy(w, response.Body)
 	}
 	if isH2 {
 		detail.Response.setTrailers(response.Trailer)
-		detail.Response.setGRPC(&capturedResponse.body)
 		for name, values := range response.Trailer {
 			w.Header()[http.TrailerPrefix+name] = values
 		}
 	}
 	capturedResponse.failed = capturedResponse.failed || err != nil
+}
+
+func isStreamingGRPC(headers http.Header) bool {
+	if grpcContentType(headers) {
+		return true
+	}
+	framed, _ := grpcWebContentType(headers)
+	return framed
 }
 
 func slicesContainFold(values []string, target string) bool {
@@ -328,9 +366,17 @@ func slicesContainFold(values []string, target string) bool {
 type flushWriter struct {
 	io.Writer
 	*http.ResponseController
+	idleTimer   *time.Timer
+	extendWrite bool
 }
 
 func (w flushWriter) Write(p []byte) (int, error) {
+	if w.idleTimer != nil {
+		w.idleTimer.Reset(2 * time.Minute)
+	}
+	if w.extendWrite {
+		_ = w.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	}
 	n, err := w.Writer.Write(p)
 	if err == nil {
 		err = w.Flush()
@@ -338,7 +384,7 @@ func (w flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *session) captureWebSocket(w http.ResponseWriter, response *http.Response, upstream io.ReadWriteCloser, detail *HTTPDetail) {
+func (s *session) captureWebSocket(w http.ResponseWriter, response *http.Response, upstream io.ReadWriteCloser, entry Entry, detail *HTTPDetail, active *activeCapture) {
 	conn, client, err := hijackStream(w)
 	if err != nil {
 		return
@@ -359,6 +405,11 @@ func (s *session) captureWebSocket(w http.ResponseWriter, response *http.Respons
 	detail.Response = captureMessage(headers)
 	frames := &webSocketCapture{}
 	frames.configure(headers)
+	if active != nil {
+		active.updateAudit(entry, detail.Rewrites, detail.Breakpoints)
+		active.setWebSocket(response.StatusCode, headers, frames)
+		s.controller.registerInFlight(s, active)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -370,7 +421,7 @@ func (s *session) captureWebSocket(w http.ResponseWriter, response *http.Respons
 	_ = conn.Close()
 	_ = upstream.Close()
 	<-done
-	detail.WebSocket = &frames.detail
+	detail.WebSocket = frames.snapshot()
 }
 
 func (s *session) runScript(ctx context.Context, rule *compiledRule, input scriptInput, match *RewriteMatch) (result rewrite) {

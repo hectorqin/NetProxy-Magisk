@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -15,9 +16,11 @@ import (
 )
 
 const (
-	wsFrameLimit   = 64
-	wsPreviewLimit = 256
-	wsMessageLimit = 64 << 10
+	wsFrameLimit       = 64
+	wsPreviewLimit     = 256
+	wsHexPreviewBytes  = 64
+	wsProtoFieldBudget = 64
+	wsMessageLimit     = 64 << 10
 )
 
 type WebSocketDetail struct {
@@ -28,13 +31,15 @@ type WebSocketDetail struct {
 }
 
 type WebSocketFrame struct {
-	Direction       string  `json:"direction"`
-	Opcode          byte    `json:"opcode"`
-	Size            uint64  `json:"size"`
-	Text            string  `json:"text,omitempty"`
-	CloseCode       *uint16 `json:"close_code,omitempty"`
-	Compressed      bool    `json:"compressed,omitempty"`
-	Truncated       bool    `json:"truncated"`
+	Direction       string       `json:"direction"`
+	Opcode          byte         `json:"opcode"`
+	Size            uint64       `json:"size"`
+	Text            string       `json:"text,omitempty"`
+	Preview         string       `json:"preview,omitempty"`
+	Fields          []ProtoField `json:"fields,omitempty"`
+	CloseCode       *uint16      `json:"close_code,omitempty"`
+	Compressed      bool         `json:"compressed,omitempty"`
+	Truncated       bool         `json:"truncated"`
 	sequence        uint64
 	final, reserved bool
 	sample          []byte
@@ -61,6 +66,19 @@ type webSocketCapture struct {
 	next                                      atomic.Uint64
 	detail                                    WebSocketDetail
 	deflate, clientNoContext, serverNoContext bool
+}
+
+func (c *webSocketCapture) snapshot() *WebSocketDetail {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.detail
+	out.Frames = make([]WebSocketFrame, len(c.detail.Frames))
+	copy(out.Frames, c.detail.Frames)
+	if len(c.detail.Messages) > 0 {
+		out.Messages = make([]WebSocketFrame, len(c.detail.Messages))
+		copy(out.Messages, c.detail.Messages)
+	}
+	return &out
 }
 
 type webSocketFrameForwarder struct {
@@ -113,7 +131,7 @@ func (c *webSocketCapture) relay(dst io.Writer, src io.Reader, direction string)
 		if pending != nil && (frame.Opcode == 0 || frame.Opcode == 1 || frame.Opcode == 2) {
 			pending.Size += frame.Size
 			pending.Truncated = pending.Truncated || frame.reserved || frame.Opcode == 0 && frame.Compressed
-			if pending.Opcode == 1 || pending.Compressed {
+			if pending.Opcode == 1 || pending.Opcode == 2 || pending.Compressed {
 				pending.sample = append(pending.sample, frame.sample[:min(len(frame.sample), wsMessageLimit-len(pending.sample))]...)
 				pending.Truncated = pending.Truncated || pending.Size > wsMessageLimit
 			}
@@ -121,8 +139,15 @@ func (c *webSocketCapture) relay(dst io.Writer, src io.Reader, direction string)
 				if pending.Compressed && c.deflate {
 					pending.sample, pending.Truncated = inflater.decode(pending.sample, pending.Truncated)
 				}
-				if pending.Opcode == 1 {
+				switch pending.Opcode {
+				case 1:
 					pending.Text, pending.Truncated = wsText(pending.sample, pending.Truncated, wsPreviewLimit)
+				case 2:
+					if frame.Opcode == 2 && !frame.Compressed && !frame.reserved {
+						pending.Preview, pending.Fields, pending.Truncated = frame.Preview, frame.Fields, frame.Truncated
+					} else {
+						populateWebSocketBinary(pending, pending.sample, pending.Truncated)
+					}
 				}
 				pending.sample = nil
 				c.recordMessage(*pending)
@@ -206,6 +231,14 @@ func readWebSocketFrame(stream io.Reader, scratch []byte) (WebSocketFrame, error
 		if frame.Opcode == 1 && !frame.Compressed && !frame.reserved {
 			frame.Text, frame.Truncated = wsText(data, size != 0, wsPreviewLimit)
 		}
+		if frame.Opcode == 2 && !frame.Compressed && !frame.reserved {
+			if frame.final {
+				populateWebSocketBinary(&frame, data, size != 0)
+			} else if len(data) > 0 {
+				frame.Preview = wsHexPreview(data)
+				frame.Truncated = size != 0 || len(data) > wsHexPreviewBytes
+			}
+		}
 		if frame.Opcode == 8 && len(data) >= 2 {
 			code := binary.BigEndian.Uint16(data)
 			frame.CloseCode = &code
@@ -214,6 +247,40 @@ func readWebSocketFrame(stream io.Reader, scratch []byte) (WebSocketFrame, error
 	}
 	_, err := io.CopyN(io.Discard, stream, size)
 	return frame, err
+}
+
+func populateWebSocketBinary(frame *WebSocketFrame, data []byte, truncated bool) {
+	if len(data) == 0 {
+		frame.Truncated = truncated
+		return
+	}
+	frame.Preview = wsHexPreview(data)
+	if !truncated && len(data) <= grpcMessageBytes {
+		budget := wsProtoFieldBudget
+		if fields, ok := protoFields(data, 0, &budget); ok && len(fields) > 0 {
+			frame.Fields = fields
+			frame.Truncated = false
+			return
+		}
+	}
+	frame.Truncated = truncated || len(data) > wsHexPreviewBytes
+}
+
+func wsHexPreview(data []byte) string {
+	sample := data[:min(len(data), wsHexPreviewBytes)]
+	encoded := hex.EncodeToString(sample)
+	var out strings.Builder
+	out.Grow(len(sample)*3 + 2)
+	for i := 0; i < len(encoded); i += 2 {
+		if i > 0 {
+			out.WriteByte(' ')
+		}
+		out.WriteString(encoded[i : i+2])
+	}
+	if len(data) > wsHexPreviewBytes {
+		out.WriteString(" …")
+	}
+	return out.String()
 }
 
 func wsText(data []byte, truncated bool, limit int) (string, bool) {

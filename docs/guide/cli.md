@@ -31,7 +31,7 @@ su -c '/data/adb/modules/netproxy/netproxyctl help'
 ## 命令组
 
 ```text
-service  catalog  node  sub  mode
+service  catalog  node  policy  sub   mode
 network  app      ebpf  config  logs  api
 ```
 

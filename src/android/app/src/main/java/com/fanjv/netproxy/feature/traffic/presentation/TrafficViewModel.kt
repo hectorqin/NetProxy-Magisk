@@ -24,6 +24,8 @@ import com.fanjv.netproxy.feature.traffic.data.AlpnBypass
 import com.fanjv.netproxy.feature.traffic.data.RewriteRule
 import com.fanjv.netproxy.feature.traffic.data.TrafficChangedException
 import com.fanjv.netproxy.feature.traffic.data.TrafficRepository
+import com.fanjv.netproxy.feature.traffic.data.mergedWith
+import com.fanjv.netproxy.feature.traffic.data.normalizeCaptureSearchQuery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +65,7 @@ internal data class TrafficState(
     val selectedBatch: String? = null,
     val selectedDomain: String? = null,
     val selectedResponseTypes: Set<String> = emptySet(),
+    val searchQuery: String = "",
     val page: CapturePage? = null,
     val loadingOlder: Boolean = false,
     val olderError: Throwable? = null,
@@ -110,6 +113,7 @@ internal class TrafficViewModel(
     private var detailJob: Job? = null
     private var olderJob: Job? = null
     private var pollJob: Job? = null
+    private var searchJob: Job? = null
 
     suspend fun replay(id: String, edit: CaptureReplayEdit?) =
         repository.replay(id, edit)
@@ -117,12 +121,16 @@ internal class TrafficViewModel(
     suspend fun exportHAR(query: Map<String, String>, destination: File) = repository.exportHAR(query, destination)
 
     suspend fun importHAR(name: String, source: File) {
+        cancelPaging()
         val batch = repository.importHAR(name, source)
-        val head = attempt { captureHead(batch.id, host = null, responseTypes = emptySet()) }
+        val head = attempt { captureHead(batch.id, host = null, responseTypes = emptySet(), query = "") }
         val batches = attempt { repository.batches() }
         _state.update {
-            applyHead(it.copy(page = null, records = TrafficContent()), head).copy(selectedBatch = batch.id,
-                selectedDomain = null, selectedResponseTypes = emptySet(), batches = it.batches.refreshed(batches))
+            applyHead(it.copy(page = null, records = TrafficContent()), head, running = false).copy(
+                selectedBatch = batch.id,
+                selectedDomain = null, selectedResponseTypes = emptySet(), searchQuery = "",
+                batches = it.batches.refreshed(batches),
+            )
         }
     }
 
@@ -134,9 +142,12 @@ internal class TrafficViewModel(
         detailJob = viewModelScope.launch {
             launch {
                 val result = attempt { repository.detail(id) }
-                _state.update {
-                    it.copy(selectedRecord = it.selectedRecord?.copy(loading = false,
-                        detail = result.getOrNull(), error = result.exceptionOrNull()))
+                val detail = result.getOrNull()
+                _state.update { current ->
+                    val selected = current.selectedRecord?.takeIf { it.record.id == id } ?: return@update current
+                    val updatedRecord = if (detail == null) selected.record else selected.record.mergedWith(detail)
+                    current.copy(selectedRecord = selected.copy(loading = false, record = updatedRecord,
+                        detail = detail, error = result.exceptionOrNull()))
                 }
             }
             val exit = record.exit
@@ -153,6 +164,24 @@ internal class TrafficViewModel(
                     _state.update { it.copy(selectedRecord = it.selectedRecord?.copy(app = app)) }
                     loadAppIcon(app.iconKey)
                 }
+            }
+        }
+    }
+
+    fun refreshOpenRecord(id: String) {
+        if (detailJob?.isActive == true) return
+        detailJob = viewModelScope.launch {
+            val detail = attempt { repository.detail(id) }.getOrNull() ?: return@launch
+            _state.update { current ->
+                val selected = current.selectedRecord?.takeIf { it.record.id == id } ?: return@update current
+                val updatedRecord = selected.record.mergedWith(detail)
+                val updatedList = current.records.value?.map { item ->
+                    if (item.id == id) item.mergedWith(detail) else item
+                }
+                current.copy(
+                    records = if (updatedList == null) current.records else current.records.copy(value = updatedList),
+                    selectedRecord = selected.copy(loading = false, record = updatedRecord, detail = detail, error = null),
+                )
             }
         }
     }
@@ -183,15 +212,18 @@ internal class TrafficViewModel(
                 val nextRules = rules.await()
                 val nextPolicy = policy.await()
                 val nextApps = apps.await()
-                _state.update { current -> applyHead(current, head).copy(
-                    status = current.status.refreshed(nextStatus),
-                    batches = current.batches.refreshed(nextBatches),
-                    selectedBatch = selected,
-                    rules = current.rules.refreshed(nextRules),
-                    policy = current.policy.refreshed(nextPolicy),
-                    captureAppPolicy = nextApps.getOrNull(),
-                    loading = false,
-                ) }
+                _state.update { current ->
+                    val refreshedStatus = current.status.refreshed(nextStatus)
+                    applyHead(current, head, running = refreshedStatus.value?.running == true && selected == null).copy(
+                        status = refreshedStatus,
+                        batches = current.batches.refreshed(nextBatches),
+                        selectedBatch = selected,
+                        rules = current.rules.refreshed(nextRules),
+                        policy = current.policy.refreshed(nextPolicy),
+                        captureAppPolicy = nextApps.getOrNull(),
+                        loading = false,
+                    )
+                }
             }
         }
     }
@@ -225,6 +257,27 @@ internal class TrafficViewModel(
         }
     }
 
+    fun setSearchQuery(raw: String) {
+        val normalized = normalizeCaptureSearchQuery(raw)
+        if (normalized == state.value.searchQuery && searchJob?.isActive != true) return
+        cancelPaging()
+        _state.update { it.copy(searchQuery = normalized) }
+        searchJob = viewModelScope.launch {
+            val current = state.value
+            val batch = current.selectedBatch
+            val domain = current.selectedDomain
+            val responseTypes = current.selectedResponseTypes
+            val head = attempt {
+                captureHead(batch, host = domain, responseTypes = responseTypes, query = normalized)
+            }
+            _state.update { latest ->
+                if (latest.searchQuery != normalized || latest.selectedBatch != batch ||
+                    latest.selectedDomain != domain || latest.selectedResponseTypes != responseTypes) latest
+                else applyHead(latest.copy(page = null), head)
+            }
+        }
+    }
+
     fun deleteBatch(id: String) = mutate {
         repository.deleteBatch(id)
         val batches = attempt { repository.batches() }
@@ -242,17 +295,18 @@ internal class TrafficViewModel(
         olderJob = viewModelScope.launch {
             val result = attempt {
                 val older = repository.page(batch = page.batch, before = before, oldest = page.oldest,
-                    host = current.selectedDomain, responseTypes = current.selectedResponseTypes)
+                    host = current.selectedDomain, responseTypes = current.selectedResponseTypes,
+                    query = current.searchQuery)
                 if (older.oldest != page.oldest) captureHead(current.selectedBatch) to true else older to false
             }
             _state.update { latest ->
-                if (latest.page?.batch != page.batch || latest.page?.before != before) {
+                if (latest.page?.batch != page.batch || latest.page?.before != before || latest.searchQuery != current.searchQuery) {
                     latest.copy(loadingOlder = false)
                 } else result.fold(
                     { (older, reset) ->
                         if (reset) applyHead(latest, Result.success(older)).copy(loadingOlder = false)
                         else latest.copy(
-                            page = latest.page?.copy(before = older.before),
+                            page = latest.page.copy(before = older.before),
                             records = TrafficContent(mergeRecords(latest.records.value.orEmpty(), older.entries)),
                             loadingOlder = false,
                         )
@@ -266,16 +320,17 @@ internal class TrafficViewModel(
     fun pollRecords() {
         val current = state.value
         if (current.busy || current.loadingOlder || current.selectedBatch != null ||
-            current.status.value?.running != true || pollJob?.isActive == true) return
+            current.status.value?.running != true || pollJob?.isActive == true || searchJob?.isActive == true) return
         val previous = current.page ?: return
         pollJob = viewModelScope.launch {
             val update = attempt {
-                repository.page(since = previous.since, host = current.selectedDomain, responseTypes = current.selectedResponseTypes)
+                repository.page(since = previous.since, host = current.selectedDomain,
+                    responseTypes = current.selectedResponseTypes, query = current.searchQuery)
             }.getOrNull() ?: return@launch
             val reset = previous.since == null || previous.batch != update.batch || previous.oldest != update.oldest
             val head = if (reset && previous.since != null) attempt { captureHead() }.getOrNull() ?: return@launch else update
             _state.update { latest ->
-                if (latest.page != previous || latest.selectedBatch != null) latest
+                if (latest.page != previous || latest.selectedBatch != null || latest.searchQuery != current.searchQuery) latest
                 else if (reset) applyHead(latest, Result.success(head))
                 else latest.copy(
                     page = previous.copy(since = head.since),
@@ -285,24 +340,34 @@ internal class TrafficViewModel(
         }
     }
 
-    private suspend fun captureHead(id: String? = null, host: String? = state.value.selectedDomain,
-        responseTypes: Set<String> = state.value.selectedResponseTypes): CapturePage = try {
-        repository.page(batch = id, host = host, responseTypes = responseTypes)
+    private suspend fun captureHead(
+        id: String? = null,
+        host: String? = state.value.selectedDomain,
+        responseTypes: Set<String> = state.value.selectedResponseTypes,
+        query: String = state.value.searchQuery,
+    ): CapturePage = try {
+        repository.page(batch = id, host = host, responseTypes = responseTypes, query = query)
     } catch (error: ModuleApiException) {
-        if (host != null || responseTypes.isNotEmpty() || error.resultCode != "api.not_found") throw error
+        if (host != null || responseTypes.isNotEmpty() || query.isNotEmpty() || error.resultCode != "api.not_found") throw error
         CapturePage(repository.records(id), batch = id)
     }
 
-    private fun applyHead(state: TrafficState, result: Result<CapturePage>): TrafficState = result.fold(
+    private fun applyHead(
+        state: TrafficState,
+        result: Result<CapturePage>,
+        running: Boolean = state.status.value?.running == true && state.selectedBatch == null,
+    ): TrafficState = result.fold(
         { head ->
             val prior = state.records.value.orEmpty()
             val previous = state.page
             val headIDs = head.entries.mapNotNullTo(mutableSetOf()) { it.id }
             val retain = previous?.batch != null && previous.batch == head.batch && previous.oldest == head.oldest &&
                 prior.any { it.id in headIDs }
+            val allHeadStreaming = running && head.entries.isNotEmpty() && head.entries.all { it.streaming }
+            val filteredPrior = if (allHeadStreaming) prior else prior.filterNot { it.streaming && it.id !in headIDs }
             state.copy(
-                page = if (retain) head.copy(before = previous?.before) else head,
-                records = TrafficContent(if (retain) mergeRecords(head.entries, prior) else head.entries),
+                page = if (retain) head.copy(before = previous.before) else head,
+                records = TrafficContent(if (retain) mergeRecords(head.entries, filteredPrior) else head.entries),
                 olderError = null,
             )
         },
@@ -315,6 +380,7 @@ internal class TrafficViewModel(
     private fun cancelPaging() {
         olderJob?.cancel()
         pollJob?.cancel()
+        searchJob?.cancel()
         _state.update { it.copy(loadingOlder = false, olderError = null) }
     }
 
@@ -358,9 +424,17 @@ internal class TrafficViewModel(
     fun clear() = mutate {
         val status = repository.clear()
         val batches = attempt { repository.batches() }
-        val head = attempt { captureHead() }
-        _state.update { it.copy(status = TrafficContent(status), records = TrafficContent(emptyList()),
-            batches = it.batches.refreshed(batches), selectedBatch = null, page = head.getOrNull()) }
+        val head = attempt { captureHead(id = null) }
+        _state.update { current ->
+            applyHead(
+                current.copy(page = null, records = TrafficContent(), selectedBatch = null),
+                head,
+                running = status.running,
+            ).copy(
+                status = TrafficContent(status),
+                batches = current.batches.refreshed(batches),
+            )
+        }
     }
 
     fun loadAppCatalog() {

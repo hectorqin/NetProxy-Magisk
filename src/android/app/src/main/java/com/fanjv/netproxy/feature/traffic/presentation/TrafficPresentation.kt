@@ -4,6 +4,7 @@ import com.fanjv.netproxy.feature.traffic.data.CaptureRecord
 import com.fanjv.netproxy.feature.traffic.data.CapturedHttp
 import com.fanjv.netproxy.feature.traffic.data.RewriteMatch
 import com.fanjv.netproxy.feature.traffic.data.RewriteRule
+import com.fanjv.netproxy.feature.traffic.data.normalizeCaptureSearchQuery
 import java.security.MessageDigest
 import java.net.URLDecoder
 import java.util.Base64
@@ -13,16 +14,23 @@ import kotlinx.serialization.json.JsonElement
 internal fun CaptureRecord.matchesSession(
     query: String, method: String?, statusClass: Int?, tls: String?,
     rewrittenOnly: Boolean = false, app: String? = null, outbound: String? = null,
-): Boolean =
-    (method == null || this.method == method) &&
+    serverMatchedQuery: String = "",
+): Boolean {
+    val trimmed = normalizeCaptureSearchQuery(query)
+    val serverTrimmed = normalizeCaptureSearchQuery(serverMatchedQuery)
+    // 防抖期间退格删字（子串）或前向追加字符（前缀）时保留已命中的深层记录，待服务端新结果到达后整体替换。
+    val matchedOnServer = trimmed.isNotEmpty() && serverTrimmed.isNotEmpty() &&
+        (serverTrimmed.contains(trimmed, ignoreCase = true) || trimmed.startsWith(serverTrimmed, ignoreCase = true))
+    return (method == null || this.method == method) &&
         (!rewrittenOnly || rewritten) &&
         (app == null || appKey == app) &&
         (outbound == null || this.outbound == outbound || exit?.chain?.any { it.tag == outbound } == true) &&
         (statusClass == null || status / 100 == statusClass) &&
         (tls == null || tls == "decrypted" && this.tls == "decrypted" ||
             tls == "tunnel" && this.tls != "decrypted" && (this.tls != null || this.method == "TCP")) &&
-        (query.isBlank() || "$host${target.orEmpty()}".contains(query.trim(), ignoreCase = true) ||
-            "${if (this.tls == "decrypted") "https" else "http"}://$host${target.orEmpty()}".contains(query.trim(), ignoreCase = true))
+        (trimmed.isEmpty() || matchedOnServer || "$host${target.orEmpty()}".contains(trimmed, ignoreCase = true) ||
+            "${if (this.tls == "decrypted") "https" else "http"}://$host${target.orEmpty()}".contains(trimmed, ignoreCase = true))
+}
 
 private val prettyJson = Json { prettyPrint = true }
 
@@ -120,7 +128,12 @@ internal fun bodyChunks(text: String): List<String> = buildList {
     }
 }
 
-internal fun asCurl(method: String, detail: CapturedHttp): String {
+internal fun asCurl(
+    method: String,
+    detail: CapturedHttp,
+    protocol: String? = null,
+    streaming: Boolean = false,
+): String {
     fun quote(value: String) = "'" + value.replace("'", "'\"'\"'") + "'"
     val request = detail.request
     val body = request.body
@@ -130,7 +143,10 @@ internal fun asCurl(method: String, detail: CapturedHttp): String {
         else -> null
     }
     val args = buildList {
-        add("curl -q --globoff --request ${quote(method)}")
+        add("curl -q --globoff")
+        if (protocol == "h2") add("--http2")
+        if (detail.sse != null) add("--no-buffer")
+        add("--request ${quote(method)}")
         request.headers.forEach { (name, values) ->
             if (!name.equals("Content-Length", true) && !name.equals("Transfer-Encoding", true) &&
                 !name.equals("Proxy-Authorization", true) && !(body.decoded && name.equals("Content-Encoding", true))) {
@@ -150,6 +166,6 @@ internal fun asCurl(method: String, detail: CapturedHttp): String {
     val command = if (!encoded.isNullOrEmpty()) {
         "printf %s ${quote(encoded)} | base64 -d | $args"
     } else args
-    return if (detail.urlTruncated || request.headersTruncated || request.trailers.isNotEmpty() ||
+    return if (streaming || detail.urlTruncated || request.headersTruncated || request.trailers.isNotEmpty() ||
         request.trailersTruncated || body.truncated || body.blob) "# Capture incomplete; replay may differ\n$command" else command
 }

@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"math"
@@ -37,8 +38,8 @@ func (c *Controller) ImportHAR(ctx context.Context, name string, input io.Reader
 	}
 	var archive struct {
 		Log struct {
-			Version string            `json:"version"`
-			Entries []json.RawMessage `json:"entries"`
+			Version string           `json:"version"`
+			Entries []jsontext.Value `json:"entries"`
 		} `json:"log"`
 	}
 	if json.Unmarshal(data, &archive) != nil || archive.Log.Version != "1.2" ||
@@ -72,7 +73,7 @@ func (c *Controller) ImportHAR(ctx context.Context, name string, input io.Reader
 				return Batch{}, err
 			}
 		}
-		recordJSON, err := json.Marshal(record)
+		recordJSON, err := json.Marshal(record, json.Deterministic(true))
 		if err != nil || len(recordJSON) > historyRecordLimit {
 			return Batch{}, ErrHARInvalid
 		}
@@ -91,7 +92,7 @@ func (c *Controller) ImportHAR(ctx context.Context, name string, input io.Reader
 			return Batch{}, err
 		}
 	}
-	metadata, err := json.Marshal(batch.Batch)
+	metadata, err := json.Marshal(batch.Batch, json.Deterministic(true))
 	if err != nil {
 		return Batch{}, err
 	}
@@ -129,6 +130,29 @@ func importHAREntry(entry harEntry) (Record, map[string][]byte, error) {
 		}
 		for _, message := range grpc.Messages {
 			if !validHARProtoFields(message.Fields, 0) {
+				return Record{}, nil, ErrHARInvalid
+			}
+		}
+	}
+	if ext.WebSocket != nil {
+		if len(ext.WebSocket.Frames) > wsFrameLimit || len(ext.WebSocket.Messages) > wsFrameLimit {
+			return Record{}, nil, ErrHARInvalid
+		}
+		for _, list := range [][]WebSocketFrame{ext.WebSocket.Frames, ext.WebSocket.Messages} {
+			for _, frame := range list {
+				if !validHARProtoFields(frame.Fields, 0) {
+					return Record{}, nil, ErrHARInvalid
+				}
+			}
+		}
+	}
+	if ext.SSE != nil {
+		if len(ext.SSE.Events) > sseEventLimit {
+			return Record{}, nil, ErrHARInvalid
+		}
+		for _, ev := range ext.SSE.Events {
+			if len(ev.Data) > sseEventDataLimit || len(ev.Event) > 128 || len(ev.ID) > 256 ||
+				(ev.OffsetMS != nil && *ev.OffsetMS < 0) {
 				return Record{}, nil, ErrHARInvalid
 			}
 		}
@@ -191,12 +215,12 @@ func importHAREntry(entry harEntry) (Record, map[string][]byte, error) {
 			CAStores: ext.CAStores, Sequence: ext.Sequence,
 			Outbound: ext.Outbound, Exit: ext.Exit, SourceApp: ext.SourceApp, Rewrite: ext.Rewrite, Rewritten: ext.Rewritten},
 		HTTP: &HTTPDetail{URL: req.URL, URLTruncated: ext.URLTruncated, Request: request, Response: response,
-			Rewrites: ext.Rewrites, Breakpoints: ext.Breakpoints, WebSocket: ext.WebSocket},
+			Rewrites: ext.Rewrites, Breakpoints: ext.Breakpoints, WebSocket: ext.WebSocket, SSE: ext.SSE},
 	}, blobs, nil
 }
 
 func validHARProtoFields(fields []ProtoField, depth int) bool {
-	if depth > 3 {
+	if depth > protoMaxDepth {
 		return len(fields) == 0
 	}
 	for _, field := range fields {

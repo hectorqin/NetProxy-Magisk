@@ -12,7 +12,7 @@
     <string name="traffic_rules_summary">Manage request and response scripts</string>
     <string name="traffic_https_active">HTTPS decryption on</string>
     <string name="traffic_https_inactive">HTTPS decryption off</string>
-    <string name="traffic_search">Search host or URL</string>
+    <string name="traffic_search">Search URL, headers, body or frames</string>
     <string name="traffic_no_matches">No sessions match these filters</string>
     <string name="traffic_filter_all">All</string>
     <string name="traffic_domain_filter">Domain</string>
@@ -64,6 +64,7 @@
     <string name="traffic_tls_failed">Handshake failed</string>
     <string name="traffic_certificate_rejected">Client rejected the TLS certificate</string>
     <string name="traffic_ca_untrusted">Client did not trust the certificate authority</string>
+    <string name="traffic_ech_required">Client required TLS Encrypted ClientHello (ECH)</string>
     <string name="traffic_ca_user_store">CA in Android user store</string>
     <string name="traffic_ca_system_store">CA in system store (init namespace)</string>
     <string name="traffic_ca_store_present">Found</string>
@@ -975,4 +976,15 @@
     <string name="traffic_bypass_app">App: %1$s · Android user: %2$d</string>
     <string name="traffic_bypass_created">Added: %1$s</string>
     <string name="traffic_bypass_unknown">Not recorded</string>
+    <string name="traffic_streaming">Streaming</string>
+    <string name="traffic_sse_events">SSE event stream</string>
+    <string name="traffic_sse_comments">Heartbeats &amp; comments</string>
+    <string name="traffic_sse_empty">No SSE events dispatched yet.</string>
+    <string name="traffic_match_request_header">Req header</string>
+    <string name="traffic_match_response_header">Resp header</string>
+    <string name="traffic_match_request_body">Req body</string>
+    <string name="traffic_match_response_body">Resp body</string>
+    <string name="traffic_match_protobuf">Protobuf</string>
+    <string name="traffic_match_websocket">WebSocket</string>
+    <string name="traffic_match_sse">SSE</string>
 </resources>

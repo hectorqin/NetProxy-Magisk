@@ -5,9 +5,14 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
+	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -212,6 +217,7 @@ func TestClientTLSCloseAfterCertificateDoesNotPin(t *testing.T) {
 func TestTLSHandshakeFailureClassification(t *testing.T) {
 	for alert, reason := range map[tls.AlertError]string{
 		42: "certificate_rejected", 46: "certificate_rejected", 48: "client_ca_untrusted", 49: "certificate_rejected",
+		121: "ech_required",
 	} {
 		if got := remoteCertificateReason(&net.OpError{Op: "remote error", Err: alert}); got != reason {
 			t.Errorf("remote alert %v: got %q, want %q", alert, got, reason)
@@ -532,4 +538,159 @@ func TestSystemTrustCandidatePreservesExistingRoots(t *testing.T) {
 	if err := populateStore(base, t.TempDir(), Certificate{Filename: "abcdef01.0", PEM: "conflict"}); err == nil {
 		t.Fatal("允许覆盖现有系统证书")
 	}
+}
+
+func TestClientECHRequiredBypassesNextConnectionAndQuietsLog(t *testing.T) {
+	var stdLog bytes.Buffer
+	origLog := log.Writer()
+	log.SetOutput(&stdLog)
+	defer log.SetOutput(origLog)
+
+	originCA, err := createCA(filepath.Join(t.TempDir(), "origin-ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	publicCert, err := originCA.leaf("public.example", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerCert, err := originCA.leaf("inner.example", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echConfig, echConfigList := buildTestECHConfig(echPriv.PublicKey().Bytes(), "public.example")
+
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.TLS.ServerName)
+	}))
+	origin.EnableHTTP2 = true
+	origin.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		NextProtos: []string{"h2", "http/1.1"},
+		EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{{
+			Config:     echConfig,
+			PrivateKey: echPriv.Bytes(),
+		}},
+		GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if info.ServerName == "inner.example" {
+				return &innerCert, nil
+			}
+			return &publicCert, nil
+		},
+	}
+	origin.StartTLS()
+	defer origin.Close()
+
+	originRoots := x509.NewCertPool()
+	originRoots.AddCert(originCA.cert)
+
+	layout := paths.New(t.TempDir())
+	c := New(layout)
+	c.upstreamRoots = originRoots
+	if _, err := c.SetMITMPolicy(MITMPolicy{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+
+	debugCA, err := c.Certificate(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bothRoots := x509.NewCertPool()
+	bothRoots.AddCert(originCA.cert)
+	if !bothRoots.AppendCertsFromPEM([]byte(debugCA.PEM)) {
+		t.Fatal("invalid debug CA")
+	}
+
+	uid := uint32(10268)
+	bridgeDial := bridgeFixtureFor(layout, &Exit{UID: &uid, Package: "com.example.browser"})
+	makeClient := func() *http.Client {
+		tr := &http.Transport{
+			ForceAttemptHTTP2: true,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return bridgeDial(ctx, network, origin.Listener.Addr().String())
+			},
+			TLSClientConfig: &tls.Config{
+				MinVersion:                     tls.VersionTLS13,
+				ServerName:                     "inner.example",
+				RootCAs:                        bothRoots,
+				NextProtos:                     []string{"h2", "http/1.1"},
+				EncryptedClientHelloConfigList: echConfigList,
+			},
+		}
+		t.Cleanup(tr.CloseIdleConnections)
+		return &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	}
+
+	// 第一次请求：MITM 无法解密内层 ECH，客户端验证外层证书后发送 ech_required(121) 警报。
+	_, err = makeClient().Get("https://inner.example/check")
+	var echRejected *tls.ECHRejectionError
+	if !errors.As(err, &echRejected) {
+		t.Fatalf("expected ECHRejectionError on first MITM attempt, got %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var pinned []PinnedBypass
+	for time.Now().Before(deadline) {
+		if pinned, err = c.PinnedBypasses(); err == nil && len(pinned) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(pinned) != 1 || pinned[0].Host != "public.example" || pinned[0].Reason != "ech_required" || pinned[0].Package != "com.example.browser" {
+		t.Fatalf("ECH host was not remembered with ech_required: %+v, %v", pinned, err)
+	}
+	entries := c.Entries()
+	if len(entries) != 1 || entries[0].Host != "public.example" || entries[0].TLS != "pinned_skipped" ||
+		entries[0].PassthroughReason != "ech_required" || entries[0].CAStores != nil {
+		t.Fatalf("unexpected ECH failure record: %+v", entries)
+	}
+
+	// 第二次请求：按 (public.example, com.example.browser) 直接透传，ECH 直达源站成功解密为 inner.example。
+	resp, err := makeClient().Get("https://inner.example/check")
+	if err != nil {
+		t.Fatalf("second ECH request should pass through cleanly: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "inner.example" {
+		t.Fatalf("expected passthrough ECH to reach inner.example, got status=%d body=%q", resp.StatusCode, body)
+	}
+	if entries = c.Entries(); len(entries) != 2 || entries[0].PassthroughReason != "certificate_bypassed" {
+		t.Fatalf("expected certificate_bypassed on second connection, got %+v", entries)
+	}
+	if stdLog.Len() != 0 {
+		t.Fatalf("expected zero standard log output, got %q", stdLog.String())
+	}
+}
+
+func buildTestECHConfig(pubKey []byte, publicName string) (echConfig, echConfigList []byte) {
+	var body []byte
+	body = append(body, 1)                             // config_id
+	body = binary.BigEndian.AppendUint16(body, 0x0020) // KEM: DHKEM(X25519, HKDF-SHA256)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(pubKey)))
+	body = append(body, pubKey...)
+	body = binary.BigEndian.AppendUint16(body, 4)      // cipher_suites length
+	body = binary.BigEndian.AppendUint16(body, 0x0001) // KDF: HKDF-SHA256
+	body = binary.BigEndian.AppendUint16(body, 0x0001) // AEAD: AES-128-GCM
+	body = append(body, 0)                             // maximum_name_length
+	body = append(body, byte(len(publicName)))
+	body = append(body, publicName...)
+	body = binary.BigEndian.AppendUint16(body, 0) // extensions length
+
+	echConfig = binary.BigEndian.AppendUint16(nil, 0xfe0d)
+	echConfig = binary.BigEndian.AppendUint16(echConfig, uint16(len(body)))
+	echConfig = append(echConfig, body...)
+
+	echConfigList = binary.BigEndian.AppendUint16(nil, uint16(len(echConfig)))
+	echConfigList = append(echConfigList, echConfig...)
+	return echConfig, echConfigList
 }

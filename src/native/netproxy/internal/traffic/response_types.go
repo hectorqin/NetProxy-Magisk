@@ -37,15 +37,21 @@ func (types ResponseTypes) matches(index int) bool {
 }
 
 func responseBodyType(record Record) int {
+	if record.HTTP != nil && sseContentType(record.HTTP.Response.Headers) {
+		return slices.Index(responseTypeNames[:], "text")
+	}
 	if record.HTTP == nil || record.Method == "HEAD" || record.Status == 204 || record.Status == 304 ||
 		record.Status >= 100 && record.Status < 200 || record.HTTP.Response.Body.Size == 0 {
 		return len(responseTypeNames) - 1
 	}
 	response := record.HTTP.Response
-	contentType := response.Headers.Get("Content-Type")
+	return classifyResponseMediaType(response.Headers.Get("Content-Type"), response.Body.ContentType)
+}
+
+func classifyResponseMediaType(contentType, fallbackContentType string) int {
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	if !strings.Contains(mediaType, "/") {
-		mediaType, _, _ = mime.ParseMediaType(response.Body.ContentType)
+		mediaType, _, _ = mime.ParseMediaType(fallbackContentType)
 	}
 	name := "binary"
 	switch {
@@ -84,6 +90,7 @@ func (c *Controller) HistoryResponseTypes(id, host string) ([]CaptureResponseTyp
 		id = c.activeHistoryBatch()
 	}
 	host = historyHost(host)
+	live := c.snapshotInFlightMeta(id)
 	h := c.history
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -95,6 +102,11 @@ func (c *Controller) HistoryResponseTypes(id, host string) ([]CaptureResponseTyp
 		for _, record := range batch.records {
 			if host == "" || record.host == host {
 				types[record.responseType].Count++
+			}
+		}
+		for _, meta := range live {
+			if host == "" || historyHost(meta.entry.Host) == host {
+				types[meta.responseType].Count++
 			}
 		}
 		return types, true

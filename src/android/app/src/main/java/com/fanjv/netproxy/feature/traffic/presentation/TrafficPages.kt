@@ -79,6 +79,7 @@ import com.fanjv.netproxy.feature.apps.presentation.AppInfoModel
 import com.fanjv.netproxy.feature.apps.presentation.AppIcon
 import com.fanjv.netproxy.feature.traffic.data.CaptureRecord
 import com.fanjv.netproxy.feature.traffic.data.TrafficChangedException
+import com.fanjv.netproxy.feature.traffic.data.normalizeCaptureSearchQuery
 import com.fanjv.netproxy.feature.traffic.data.responseTypeQuery
 import com.fanjv.netproxy.navigation.LocalNavigator
 import com.fanjv.netproxy.navigation.Route
@@ -285,7 +286,7 @@ internal val TrafficRowInsets = PaddingValues(horizontal = 14.dp, vertical = 8.d
 internal fun TrafficSessionsScreen(viewModel: TrafficViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val navigator = LocalNavigator.current
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf(state.searchQuery) }
     var method by rememberSaveable { mutableStateOf<String?>(null) }
     var statusClass by rememberSaveable { mutableStateOf<Int?>(null) }
     var tls by rememberSaveable { mutableStateOf<String?>(null) }
@@ -306,6 +307,21 @@ internal fun TrafficSessionsScreen(viewModel: TrafficViewModel) {
             stringResource(R.string.traffic_record_count, it.count)
     }
     LaunchedEffect(viewModel) { viewModel.loadAppCatalog() }
+    LaunchedEffect(state.selectedBatch) {
+        if (normalizeCaptureSearchQuery(query) != state.searchQuery) {
+            query = state.searchQuery
+        }
+    }
+    LaunchedEffect(query) {
+        val normalized = normalizeCaptureSearchQuery(query)
+        if (normalized == state.searchQuery) return@LaunchedEffect
+        if (normalized.isEmpty()) {
+            viewModel.setSearchQuery("")
+        } else {
+            delay(250)
+            viewModel.setSearchQuery(normalized)
+        }
+    }
     val methods = remember(records) {
         (listOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD") + records.map { it.method }).distinct()
     }
@@ -315,11 +331,15 @@ internal fun TrafficSessionsScreen(viewModel: TrafficViewModel) {
         records.flatMap { listOf(it.outbound) + it.exit?.chain.orEmpty().map { hop -> hop.tag } }
             .filter { it.isNotBlank() }.distinct().sorted()
     }
-    val visible = remember(records, query, method, statusClass, tls, rewrittenOnly, app, outbound) {
-        records.filter { it.matchesSession(query, method, statusClass, tls, rewrittenOnly, app, outbound) }
+    val visible = remember(records, query, state.searchQuery, method, statusClass, tls, rewrittenOnly, app, outbound) {
+        records.filter {
+            it.matchesSession(query, method, statusClass, tls, rewrittenOnly, app, outbound, state.searchQuery)
+        }
     }
     val groups = remember(visible, grouping) { visible.groupSessions(grouping) }
-    val listState = key(state.selectedBatch, state.selectedDomain, state.selectedResponseTypes) { rememberLazyListState() }
+    val listState = key(state.selectedBatch, state.selectedDomain, state.selectedResponseTypes, state.searchQuery) {
+        rememberLazyListState()
+    }
     val before = state.page?.before
     val running = state.status.value?.running == true
     LaunchedEffect(listState, before, visible.isNotEmpty(), state.busy, state.loadingOlder, state.olderError) {
@@ -409,8 +429,8 @@ internal fun TrafficSessionsScreen(viewModel: TrafficViewModel) {
                 val issue = state.records.error ?: state.failure
                 if (visible.isEmpty() && before == null) ContentStatus(PaddingValues(0.dp), when {
                     issue != null -> trafficError(issue, R.string.traffic_read_failed)
-                    records.isNotEmpty() || state.selectedDomain != null || state.selectedResponseTypes.isNotEmpty() ->
-                        stringResource(R.string.traffic_no_matches)
+                    records.isNotEmpty() || state.selectedDomain != null || state.selectedResponseTypes.isNotEmpty() ||
+                        state.searchQuery.isNotEmpty() -> stringResource(R.string.traffic_no_matches)
                     else -> stringResource(R.string.traffic_empty)
                 }, loading = state.loading)
                 else LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
@@ -488,6 +508,13 @@ private fun SessionRow(record: CaptureRecord, app: AppInfoModel?, onClick: () ->
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(record.host, Modifier.weight(1f), style = MiuixTheme.textStyles.footnote1,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (record.streaming) Text(stringResource(R.string.traffic_streaming), color = Color(0xFF18865C),
+                    style = MiuixTheme.textStyles.footnote2, maxLines = 1)
+                record.matchHint?.let { hint ->
+                    matchHintLabel(hint)?.let { label ->
+                        Text(label, color = primary, style = MiuixTheme.textStyles.footnote2, maxLines = 1)
+                    }
+                }
                 if (record.rewritten) Text(stringResource(R.string.traffic_rewritten), color = primary,
                     style = MiuixTheme.textStyles.footnote2, maxLines = 1)
             }
@@ -567,6 +594,18 @@ internal fun RefreshOnResume(viewModel: TrafficViewModel) {
 }
 
 @Composable
+internal fun matchHintLabel(hint: String): String? = when (hint) {
+    "request.header" -> stringResource(R.string.traffic_match_request_header)
+    "response.header" -> stringResource(R.string.traffic_match_response_header)
+    "request.body" -> stringResource(R.string.traffic_match_request_body)
+    "response.body" -> stringResource(R.string.traffic_match_response_body)
+    "protobuf" -> stringResource(R.string.traffic_match_protobuf)
+    "websocket" -> stringResource(R.string.traffic_match_websocket)
+    "sse" -> stringResource(R.string.traffic_match_sse)
+    else -> null
+}
+
+@Composable
 internal fun tlsLabel(tls: String?): String = when (tls) {
     "decrypted" -> stringResource(R.string.traffic_tls_decrypted)
     "bypass" -> stringResource(R.string.traffic_tls_bypass)
@@ -579,6 +618,7 @@ internal fun tlsLabel(tls: String?): String = when (tls) {
 internal fun passthroughLabel(reason: String): String = when (reason) {
     "certificate_rejected" -> stringResource(R.string.traffic_certificate_rejected)
     "client_ca_untrusted" -> stringResource(R.string.traffic_ca_untrusted)
+    "ech_required" -> stringResource(R.string.traffic_ech_required)
     "certificate_bypassed" -> stringResource(R.string.traffic_skip_certificate)
     "client_handshake_closed" -> stringResource(R.string.traffic_client_handshake_closed)
     "client_handshake_timeout" -> stringResource(R.string.traffic_client_handshake_timeout)

@@ -1,7 +1,8 @@
 package traffic
 
 import (
-	"encoding/json"
+	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -192,7 +193,7 @@ func (h *historyStore) warn() {
 func (h *historyStore) saveBatch(batch *savedBatch) error {
 	metadata := batch.Batch
 	metadata.Count, metadata.Size, metadata.Running = 0, 0, false
-	data, err := json.Marshal(metadata)
+	data, err := json.Marshal(metadata, json.Deterministic(true))
 	if err != nil {
 		return err
 	}
@@ -289,7 +290,7 @@ func (h *historyStore) appendPending(batch *savedBatch, pending pendingRecord) e
 		body.Truncated = body.incomplete || spool.size < body.Size
 		mediaSize += spool.size
 	}
-	data, err := json.Marshal(record)
+	data, err := json.Marshal(record, json.Deterministic(true))
 	if err != nil {
 		return err
 	}
@@ -441,6 +442,7 @@ type HistoryPage struct {
 type PageRequest struct {
 	Batch         string
 	Host          string
+	Query         string
 	Before, Since uint64
 	Incremental   bool
 	Limit         int
@@ -448,13 +450,89 @@ type PageRequest struct {
 }
 
 func (c *Controller) HistoryPage(request PageRequest) (HistoryPage, bool) {
+	page, ok, err := c.HistoryPageContext(context.Background(), request)
+	return page, ok && err == nil
+}
+
+func (c *Controller) HistoryPageContext(ctx context.Context, request PageRequest) (HistoryPage, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return HistoryPage{}, false, err
+	}
 	if c.history == nil {
-		return HistoryPage{Entries: []Entry{}}, request.Batch == ""
+		return HistoryPage{Entries: []Entry{}}, request.Batch == "", nil
 	}
 	if request.Batch == "" {
 		request.Batch = c.activeHistoryBatch()
 	}
-	return c.history.page(request)
+	limit := min(MaxHistoryPage, max(1, request.Limit))
+	request.Limit = limit
+	lowerQuery := normalizeSearchQuery(request.Query)
+
+	var liveEntries []Entry
+	if request.Before == 0 {
+		host := historyHost(request.Host)
+		if lowerQuery == "" {
+			for _, meta := range c.snapshotInFlightMeta(request.Batch) {
+				if (host != "" && historyHost(meta.entry.Host) != host) || !request.ResponseTypes.matches(meta.responseType) {
+					continue
+				}
+				liveEntries = append(liveEntries, meta.entry)
+				if len(liveEntries) == limit {
+					break
+				}
+			}
+		} else {
+			liveEntries = c.matchInFlightEntries(request.Batch, host, request.ResponseTypes, lowerQuery, limit)
+		}
+	}
+
+	if !request.Incremental && request.Before == 0 && len(liveEntries) >= limit {
+		page, ok, err := c.history.pageContext(ctx, PageRequest{
+			Batch: request.Batch, Host: request.Host, Query: request.Query,
+			Limit: 1, ResponseTypes: request.ResponseTypes,
+		})
+		if err != nil || !ok {
+			return page, false, err
+		}
+		// 若持久化批次已有匹配项，将游标指向最新持久化序号之后，避免加载更早记录时跳过首条持久化记录。
+		if latestSeq := c.history.latestSequence(page.Batch); latestSeq > 0 && len(page.Entries) > 0 {
+			page.Before = strconv.FormatUint(latestSeq+1, 10)
+		} else {
+			page.Before = ""
+		}
+		page.Entries = liveEntries[:limit]
+		return page, true, nil
+	}
+
+	histReq := request
+	if request.Before == 0 && len(liveEntries) > 0 {
+		if request.Incremental {
+			if limit+len(liveEntries) > MaxHistoryPage {
+				histReq.Limit = max(1, MaxHistoryPage-min(len(liveEntries), MaxHistoryPage/2))
+			}
+		} else {
+			histReq.Limit = limit - len(liveEntries)
+		}
+	}
+	page, ok, err := c.history.pageContext(ctx, histReq)
+	if err != nil || !ok || len(liveEntries) == 0 {
+		return page, ok, err
+	}
+	// 增量轮询必须完整返回 page.Since 覆盖的全部持久化记录，流式记录只占用剩余槽位，避免游标跳过未返回的记录。
+	liveRoom := MaxHistoryPage - len(page.Entries)
+	merged := make([]Entry, 0, min(MaxHistoryPage, len(liveEntries)+len(page.Entries)))
+	seen := make(map[string]bool, len(page.Entries))
+	for _, e := range page.Entries {
+		seen[e.ID] = true
+	}
+	for _, e := range liveEntries {
+		if !seen[e.ID] && len(merged) < liveRoom {
+			merged = append(merged, e)
+		}
+	}
+	merged = append(merged, page.Entries...)
+	page.Entries = merged
+	return page, true, nil
 }
 
 func (c *Controller) activeHistoryBatch() string {
@@ -466,10 +544,34 @@ func (c *Controller) activeHistoryBatch() string {
 	return ""
 }
 
-func (h *historyStore) page(request PageRequest) (HistoryPage, bool) {
+func (h *historyStore) latestSequence(batchID string) uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	for i := len(h.batches) - 1; i >= 0; i-- {
+		b := h.batches[i]
+		if batchID != "" && b.ID != batchID {
+			continue
+		}
+		if len(b.records) == 0 {
+			return 0
+		}
+		return b.records[len(b.records)-1].sequence
+	}
+	return 0
+}
+
+func (h *historyStore) page(request PageRequest) (HistoryPage, bool) {
+	page, ok, err := h.pageContext(context.Background(), request)
+	return page, ok && err == nil
+}
+
+func (h *historyStore) pageContext(ctx context.Context, request PageRequest) (HistoryPage, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return HistoryPage{}, false, err
+	}
+	h.mu.Lock()
 	page := HistoryPage{Entries: []Entry{}}
+	lowerQuery := normalizeSearchQuery(request.Query)
 	for i := len(h.batches) - 1; i >= 0; i-- {
 		batch := h.batches[i]
 		if request.Batch != "" && request.Batch != batch.ID {
@@ -477,13 +579,14 @@ func (h *historyStore) page(request PageRequest) (HistoryPage, bool) {
 		}
 		page.Batch = batch.ID
 		if len(batch.records) == 0 {
-			return page, true
+			h.mu.Unlock()
+			return page, true, nil
 		}
 		limit := min(MaxHistoryPage, max(1, request.Limit))
 		page.Oldest = strconv.FormatUint(batch.records[0].sequence, 10)
 		records := batch.records
-		filtered := request.Host != "" || request.ResponseTypes != 0
-		if filtered {
+		filtered := request.Host != "" || request.ResponseTypes != 0 || lowerQuery != ""
+		if request.Host != "" || request.ResponseTypes != 0 {
 			host := historyHost(request.Host)
 			records = nil
 			for _, record := range batch.records {
@@ -491,6 +594,17 @@ func (h *historyStore) page(request PageRequest) (HistoryPage, bool) {
 					records = append(records, record)
 				}
 			}
+		}
+		if lowerQuery != "" {
+			candidates := slices.Clone(records)
+			latestSeq := batch.records[len(batch.records)-1].sequence
+			batchID := batch.ID
+			h.mu.Unlock()
+			queried, err := h.queryPage(ctx, batchID, latestSeq, page, candidates, request, limit, lowerQuery)
+			if err != nil {
+				return HistoryPage{}, false, err
+			}
+			return queried, true, nil
 		}
 		low, high := 0, len(records)
 		if request.Incremental {
@@ -518,9 +632,101 @@ func (h *historyStore) page(request PageRequest) (HistoryPage, bool) {
 				page.Entries = append(page.Entries, entry)
 			}
 		}
-		return page, true
+		h.mu.Unlock()
+		return page, true, nil
 	}
-	return page, request.Batch == ""
+	h.mu.Unlock()
+	return page, request.Batch == "", nil
+}
+
+func (h *historyStore) queryPage(
+	ctx context.Context,
+	batchID string,
+	latestBatchSeq uint64,
+	page HistoryPage,
+	candidates []savedRecord,
+	request PageRequest,
+	limit int,
+	lowerQuery string,
+) (HistoryPage, error) {
+	batch := &savedBatch{Batch: Batch{ID: batchID}}
+	if request.Incremental {
+		low, _ := slices.BinarySearchFunc(candidates, request.Since, compareSequence)
+		for low < len(candidates) && candidates[low].sequence <= request.Since {
+			low++
+		}
+		var asc []Entry
+		var lastSeq uint64
+		reachedEnd := true
+		for i := low; i < len(candidates); i++ {
+			if err := ctx.Err(); err != nil {
+				return HistoryPage{}, err
+			}
+			rec, ok := h.readRecord(batch, candidates[i])
+			if !ok {
+				continue
+			}
+			matched, hint := recordMatchesQuery(rec, lowerQuery)
+			if !matched {
+				continue
+			}
+			entry := rec.Entry
+			entry.MatchHint = hint
+			asc = append(asc, entry)
+			lastSeq = candidates[i].sequence
+			if len(asc) == limit {
+				if i+1 < len(candidates) {
+					reachedEnd = false
+				}
+				break
+			}
+		}
+		for i := len(asc) - 1; i >= 0; i-- {
+			page.Entries = append(page.Entries, asc[i])
+		}
+		if reachedEnd {
+			page.Since = strconv.FormatUint(latestBatchSeq, 10)
+		} else if lastSeq > 0 {
+			page.Since = strconv.FormatUint(lastSeq, 10)
+		}
+		return page, nil
+	}
+
+	high := len(candidates)
+	if request.Before != 0 {
+		high, _ = slices.BinarySearchFunc(candidates, request.Before, compareSequence)
+	}
+	var firstSeq, lastSeq uint64
+	for i := high - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return HistoryPage{}, err
+		}
+		rec, ok := h.readRecord(batch, candidates[i])
+		if !ok {
+			continue
+		}
+		matched, hint := recordMatchesQuery(rec, lowerQuery)
+		if !matched {
+			continue
+		}
+		if len(page.Entries) == limit {
+			page.Before = strconv.FormatUint(lastSeq, 10)
+			break
+		}
+		if len(page.Entries) == 0 {
+			firstSeq = candidates[i].sequence
+		}
+		lastSeq = candidates[i].sequence
+		entry := rec.Entry
+		entry.MatchHint = hint
+		page.Entries = append(page.Entries, entry)
+	}
+	if request.Before == 0 {
+		page.Since = strconv.FormatUint(latestBatchSeq, 10)
+	} else if firstSeq > 0 {
+		page.Since = strconv.FormatUint(firstSeq, 10)
+	}
+	return page, nil
 }
 
 type CaptureDomain struct {
@@ -535,7 +741,29 @@ func (c *Controller) HistoryDomains(id string) ([]CaptureDomain, bool) {
 	if id == "" {
 		id = c.activeHistoryBatch()
 	}
-	return c.history.domains(id)
+	domains, ok := c.history.domains(id)
+	if !ok {
+		return domains, false
+	}
+	liveHosts := c.snapshotInFlightHosts(id)
+	if len(liveHosts) == 0 {
+		return domains, true
+	}
+	counts := make(map[string]int, len(domains)+len(liveHosts))
+	for _, d := range domains {
+		counts[d.Host] = d.Count
+	}
+	for _, rawHost := range liveHosts {
+		if host := historyHost(rawHost); host != "" {
+			counts[host]++
+		}
+	}
+	merged := make([]CaptureDomain, 0, len(counts))
+	for host, count := range counts {
+		merged = append(merged, CaptureDomain{Host: host, Count: count})
+	}
+	slices.SortFunc(merged, func(a, b CaptureDomain) int { return strings.Compare(a.Host, b.Host) })
+	return merged, true
 }
 
 func (h *historyStore) domains(id string) ([]CaptureDomain, bool) {

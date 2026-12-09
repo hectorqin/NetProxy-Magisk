@@ -401,4 +401,46 @@ class TrafficRepositoryTest {
         val error = runCatching { repository.certificate() }.exceptionOrNull() as ModuleApiException
         assertEquals("traffic.ca_invalid", error.resultCode)
     }
+
+    @Test fun pageSearchQueryBypassesCacheAndDetailDecodesSseAndBinaryWs() = runBlocking {
+        val batch = "A".repeat(26)
+        val cache = CapturePageCache(cacheDir.root, Json)
+        var pageCalls = 0
+        val repository = TrafficRepository(ModuleApiClient(TestApiTransport { request ->
+            when (request.path) {
+                "/traffic/page" -> {
+                    pageCalls++
+                    if (pageCalls == 2) {
+                        assertEquals(mapOf("batch" to batch, "before" to "5", "query" to "token"), request.query)
+                    }
+                    apiSuccess("""{"entries":[{"time":"now","method":"GET","host":"stream.test","outbound":"Proxy","status":200,"duration_ms":120,"streaming":true,"match_hint":"sse"}],"batch":"$batch","oldest":"1"}""")
+                }
+                "/traffic/detail" -> apiSuccess("""
+                    {"id":"$batch","streaming":true,"status":200,"duration_ms":240,"http":{"url":"https://stream.test/sse","url_truncated":false,
+                    "request":{"headers":{},"headers_truncated":false,"body":{"data":"","format":"text","truncated":false}},
+                    "response":{"headers":{"Content-Type":["text/event-stream"]},"headers_truncated":false,
+                    "grpc":{"protocol":"protobuf","messages":[{"size":5,"fields":[{"number":1,"wire":0,"value":"42"}]}]},
+                    "body":{"data":"","format":"text","truncated":false}},
+                    "sse":{"events":[{"index":1,"event":"delta","id":"e1","data":"{\"ok\":true}","retry":1000,"size":11,"offset_ms":15}],"comment_count":2},
+                    "websocket":{"frames":[{"direction":"receive","opcode":2,"size":4,"preview":"08 2a","fields":[{"number":1,"wire":0,"value":"42"}],"truncated":false}],"truncated":false}}}
+                """.trimIndent())
+                else -> error("Unexpected request ${request.path}")
+            }
+        }), cache)
+        repository.page(batch, before = "5", oldest = "1")
+        val searched = repository.page(batch, before = "5", oldest = "1", query = "  token  ")
+        assertEquals(2, pageCalls)
+        assertTrue(searched.entries.single().streaming)
+        assertEquals("sse", searched.entries.single().matchHint)
+
+        val detail = repository.detail(batch)
+        assertTrue(detail.streaming)
+        assertEquals(240L, detail.durationMs)
+        val http = requireNotNull(detail.http)
+        assertEquals("protobuf", http.response.grpc?.protocol)
+        assertEquals("delta", http.sse?.events?.single()?.event)
+        assertEquals(2, http.sse?.commentCount)
+        assertEquals("08 2a", http.websocket?.frames?.single()?.preview)
+        assertEquals("42", http.websocket?.frames?.single()?.fields?.single()?.value)
+    }
 }

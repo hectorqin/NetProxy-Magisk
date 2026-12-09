@@ -97,6 +97,8 @@ func remoteCertificateReason(err error) string {
 			return "client_ca_untrusted"
 		case tls.AlertError(42).Error(), tls.AlertError(46).Error(), tls.AlertError(49).Error():
 			return "certificate_rejected"
+		case tls.AlertError(121).Error():
+			return "ech_required"
 		}
 	}
 	return ""
@@ -256,8 +258,10 @@ func (s *session) recordHandshakeFailure(metadata flow, host string, policy *mit
 	}
 	entry := metadata.entry(now, "TLS", host)
 	entry.TLS, entry.PassthroughReason, entry.DurationMS = "handshake_failed", reason, time.Since(now).Milliseconds()
-	if reason == "certificate_rejected" || reason == "client_ca_untrusted" || reason == "client_closed_after_handshake" {
-		entry.CAStores = observeCAStores(metadata.sourceApp, policy.ca.public)
+	if reason == "certificate_rejected" || reason == "client_ca_untrusted" || reason == "client_closed_after_handshake" || reason == "ech_required" {
+		if reason != "ech_required" {
+			entry.CAStores = observeCAStores(metadata.sourceApp, policy.ca.public)
+		}
 		if s.controller.rememberPinned(host, metadata.sourceApp, reason) {
 			entry.TLS = "pinned_skipped"
 		}

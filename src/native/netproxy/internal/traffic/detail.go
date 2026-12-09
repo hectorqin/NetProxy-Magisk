@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
@@ -39,6 +40,7 @@ type HTTPDetail struct {
 	Rewrites     []RewriteMatch    `json:"rewrites,omitempty"`
 	Breakpoints  []BreakpointAudit `json:"breakpoints,omitempty"`
 	WebSocket    *WebSocketDetail  `json:"websocket,omitempty"`
+	SSE          *SSEDetail        `json:"sse,omitempty"`
 }
 
 type CapturedMessage struct {
@@ -87,12 +89,13 @@ func (d *HTTPDetail) size() int {
 	}
 	if d.WebSocket != nil {
 		for _, frame := range d.WebSocket.Frames {
-			size += 128 + len(frame.Text)
+			size += 128 + len(frame.Text) + len(frame.Preview) + protoFieldsSize(frame.Fields)
 		}
 		for _, message := range d.WebSocket.Messages {
-			size += 128 + len(message.Text)
+			size += 128 + len(message.Text) + len(message.Preview) + protoFieldsSize(message.Fields)
 		}
 	}
+	size += sseDetailSize(d.SSE)
 	return size
 }
 
@@ -104,6 +107,9 @@ type bodyCapture struct {
 	binary    bool
 	spool     *mediaSpool
 	grpc      *grpcCapture
+	protoRaw  bool
+	protoBuf  []byte
+	sse       *sseCapture
 }
 
 func (c *bodyCapture) Write(p []byte) (int, error) {
@@ -111,6 +117,15 @@ func (c *bodyCapture) Write(p []byte) (int, error) {
 	defer c.mu.Unlock()
 	if c.grpc != nil {
 		c.grpc.offer(p)
+	}
+	if c.protoRaw && len(c.protoBuf) <= grpcMessageBytes {
+		n := min(grpcMessageBytes+1-len(c.protoBuf), len(p))
+		if n > 0 {
+			c.protoBuf = append(c.protoBuf, p[:n]...)
+		}
+	}
+	if c.sse != nil {
+		c.sse.offer(p)
 	}
 	if c.binary {
 		if c.spool != nil {
@@ -126,6 +141,12 @@ func (c *bodyCapture) Write(p []byte) (int, error) {
 	c.truncated = c.truncated || n < len(p)
 	c.total += int64(len(p))
 	return len(p), nil
+}
+
+func (c *bodyCapture) totalBytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
 }
 
 func (c *bodyCapture) body(headers http.Header, length int64, incomplete bool) CapturedBody {
@@ -248,19 +269,48 @@ func (m *CapturedMessage) setTrailers(source http.Header) {
 	}
 }
 
-func (m *CapturedMessage) setGRPC(c *bodyCapture) {
+func (c *bodyCapture) grpcSnapshot(headers, trailers http.Header, incomplete bool) *GRPCDetail {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.grpc != nil {
-		m.GRPC = c.grpc.snapshot(m.Headers, m.Trailers)
-		m.size += len(m.GRPC.Messages) * grpcMessageBytes * 2
+		return c.grpc.snapshot(headers, trailers, incomplete)
+	}
+	if c.protoRaw {
+		return decodeProtobufBody(c.protoBuf, c.total, headers, incomplete)
+	}
+	return nil
+}
+
+func (c *bodyCapture) sseSnapshot(incomplete bool) *SSEDetail {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sse == nil {
+		return nil
+	}
+	return c.sse.snapshot(c.data, c.truncated, incomplete)
+}
+
+func (m *CapturedMessage) setGRPC(c *bodyCapture, incomplete bool) {
+	if detail := c.grpcSnapshot(m.Headers, m.Trailers, incomplete); detail != nil {
+		m.GRPC = detail
+		m.size += grpcDetailSize(detail)
+	}
+}
+
+func (d *HTTPDetail) setSSE(c *bodyCapture, incomplete bool) {
+	if detail := c.sseSnapshot(incomplete); detail != nil {
+		d.SSE = detail
 	}
 }
 
 func (c *bodyCapture) initMedia(headers http.Header, factory func() *mediaSpool) {
-	if grpcContentType(headers) {
-		c.grpc = &grpcCapture{encoding: strings.ToLower(headers.Get("Grpc-Encoding"))}
-	}
+	c.initMediaAt(headers, factory, time.Now())
+}
+
+func (c *bodyCapture) initMediaAt(headers http.Header, factory func() *mediaSpool, startedAt time.Time) {
+	c.grpc = newGRPCCapture(headers)
+	c.protoRaw = c.grpc == nil && protobufBodyContentType(headers)
+	c.sse = newSSECapture(headers, startedAt)
 	c.binary = mediaBody(headers)
 	if c.binary && factory != nil {
 		c.spool = factory()
@@ -280,17 +330,22 @@ func (c *bodyCapture) finishMedia() *mediaSpool {
 
 type captureWriter struct {
 	http.ResponseWriter
-	message *CapturedMessage
-	body    bodyCapture
-	failed  bool
-	head    bool
-	factory func() *mediaSpool
+	message   *CapturedMessage
+	body      bodyCapture
+	failed    bool
+	head      bool
+	startedAt time.Time
+	factory   func() *mediaSpool
+	onHeader  func(status int, headers http.Header)
 }
 
 func (w *captureWriter) WriteHeader(status int) {
 	*w.message = captureMessage(w.Header())
 	if !w.head && w.body.spool == nil && status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified {
-		w.body.initMedia(w.Header(), w.factory)
+		w.body.initMediaAt(w.Header(), w.factory, w.startedAt)
+	}
+	if w.onHeader != nil {
+		w.onHeader(status, w.Header())
 	}
 	w.ResponseWriter.WriteHeader(status)
 }

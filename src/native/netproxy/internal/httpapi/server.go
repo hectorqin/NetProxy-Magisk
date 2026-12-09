@@ -11,6 +11,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -37,6 +38,8 @@ const (
 	bodyLimit        = 4 << 20
 	maxOperationTime = 10 * time.Minute
 )
+
+var quietHTTPLog = log.New(io.Discard, "", 0)
 
 type Server struct {
 	options          moduleapp.Options
@@ -125,7 +128,7 @@ func (s *Server) serveListener(ctx context.Context, listener net.Listener) error
 	if traffic.Enabled(paths.New(s.options.ModuleDir)) {
 		_ = s.traffic.Start()
 	}
-	server := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
+	server := &http.Server{Handler: s, ErrorLog: quietHTTPLog, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	var serveErr error
