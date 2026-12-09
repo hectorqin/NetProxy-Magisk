@@ -797,7 +797,7 @@
  func (h *vmessDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 --- /dev/null
 +++ b/route/netproxy_sniff_destination.go
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,57 @@
 +package route
 +
 +import (
@@ -812,7 +812,7 @@
 +func (r *Router) applyNetProxySniffDestination(ctx context.Context, metadata *adapter.InboundContext, rule adapter.Rule, outbound adapter.Outbound, packet bool) {
 +	if !r.netProxySniffDestination || metadata.Inbound != "netproxy-in" || !metadata.Destination.IsIP() ||
 +		metadata.RouteOriginalDestination.IsValid() || metadata.FakeIP || metadata.DestOverride ||
-+		metadata.SniffHasECHExtension || !M.IsDomainName(metadata.SniffHost) {
++		!M.IsDomainName(metadata.SniffHost) || r.isNetProxyECHOuterHost(metadata) {
 +		return
 +	}
 +	if rule != nil {
@@ -847,13 +847,22 @@
 +	metadata.DestinationAddresses = nil
 +	r.logger.DebugContext(ctx, "managed proxy destination overridden as ", destination)
 +}
++
++func (r *Router) isNetProxyECHOuterHost(metadata *adapter.InboundContext) bool {
++	if !metadata.SniffHasECHExtension {
++		return false
++	}
++	publicNames, ok := r.dns.(interface{ IsNetProxyECHPublicName(string) bool })
++	return ok && publicNames.IsNetProxyECHPublicName(metadata.SniffHost)
++}
 --- /dev/null
 +++ b/route/netproxy_sniff_destination_test.go
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,111 @@
 +package route
 +
 +import (
 +	"net/netip"
++	"strings"
 +	"testing"
 +
 +	"github.com/sagernet/sing-box/adapter"
@@ -868,9 +877,9 @@
 +	ip := M.ParseSocksaddr("192.0.2.1:443")
 +	domain := M.ParseSocksaddr("example.com:443")
 +	tests := []struct {
-+		name, inbound, outbound, host     string
-+		destination, explicit             M.Socksaddr
-+		packet, bypass, ech, off, rewrite bool
++		name, inbound, outbound, host                 string
++		destination, explicit                         M.Socksaddr
++		packet, bypass, ech, echPublic, off, rewrite bool
 +	}{
 +		{name: "TCP", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, rewrite: true},
 +		{name: "UDP", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, packet: true, rewrite: true},
@@ -881,12 +890,17 @@
 +		{name: "original hostname", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "other.example.com", destination: domain},
 +		{name: "explicit route override", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, explicit: M.ParseSocksaddr("192.0.2.2:443")},
 +		{name: "no sniff host", inbound: "netproxy-in", outbound: C.TypeVLESS, destination: ip, packet: true},
-+		{name: "ECH outer host", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, ech: true},
++		{name: "GREASE ECH", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, ech: true, rewrite: true},
++		{name: "ECH outer host", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, ech: true, echPublic: true},
++		{name: "public name without ECH", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, echPublic: true, rewrite: true},
 +		{name: "disabled switch", inbound: "netproxy-in", outbound: C.TypeVLESS, host: "example.com", destination: ip, off: true},
 +	}
 +	for _, tt := range tests {
 +		t.Run(tt.name, func(t *testing.T) {
 +			router := &Router{logger: log.NewNOPFactory().NewLogger("router"), netProxySniffDestination: !tt.off}
++			if tt.echPublic {
++				router.dns = &netProxyECHDNSRouter{publicName: "EXAMPLE.com"}
++			}
 +			metadata := adapter.InboundContext{
 +				Inbound: tt.inbound, SniffHost: tt.host, Destination: tt.destination, SniffHasECHExtension: tt.ech,
 +				RouteOriginalDestination: tt.explicit, DestinationAddresses: []netip.Addr{ip.Addr},
@@ -918,6 +932,15 @@
 +type netProxyPacketIPOutbound struct{ testFlowOutbound }
 +
 +func (*netProxyPacketIPOutbound) NetProxyPacketDestinationIPOnly() bool { return true }
++
++type netProxyECHDNSRouter struct {
++	testL3DNSRouter
++	publicName string
++}
++
++func (r *netProxyECHDNSRouter) IsNetProxyECHPublicName(name string) bool {
++	return strings.EqualFold(name, r.publicName)
++}
 +
 +type netProxyDNSManager struct {
 +	adapter.DNSTransportManager
@@ -1089,3 +1112,142 @@
 +	})
 +	return true, err
 +}
+--- /dev/null
++++ b/dns/netproxy_ech_public_name.go
+@@ -0,0 +1,43 @@
++package dns
++
++import (
++	"strings"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++
++	mDNS "github.com/miekg/dns"
++)
++
++func (r *Router) recordNetProxyECHPublicNames(message *mDNS.Msg, response *mDNS.Msg, transport adapter.DNSTransport) {
++	if r.netProxyECHPublicNames == nil || len(message.Question) == 0 || message.Question[0].Qtype != mDNS.TypeHTTPS ||
++		response == nil || response.Rcode != mDNS.RcodeSuccess {
++		return
++	}
++	if transport != nil && transport.Type() == C.DNSTypeFakeIP {
++		return
++	}
++	for _, answer := range response.Answer {
++		record, isHTTPS := answer.(*mDNS.HTTPS)
++		if !isHTTPS {
++			continue
++		}
++		publicName := strings.ToLower(FqdnToDomain(echPublicName(record)))
++		if publicName == "" {
++			continue
++		}
++		lifetime := max(time.Duration(max(answer.Header().Ttl, 1))*time.Second, C.DefaultDNSTTL*time.Second)
++		if _, expireAt, loaded := r.netProxyECHPublicNames.GetWithLifetime(publicName); !loaded || time.Until(expireAt) < lifetime {
++			r.netProxyECHPublicNames.AddWithLifetime(publicName, struct{}{}, lifetime)
++		}
++	}
++}
++
++func (r *Router) IsNetProxyECHPublicName(name string) bool {
++	if r.netProxyECHPublicNames == nil || name == "" {
++		return false
++	}
++	_, loaded := r.netProxyECHPublicNames.Get(strings.ToLower(FqdnToDomain(name)))
++	return loaded
++}
+--- /dev/null
++++ b/dns/netproxy_ech_public_name_test.go
+@@ -0,0 +1,54 @@
++package dns
++
++import (
++	"testing"
++
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/crypto/cryptobyte"
++)
++
++func TestNetProxyLearnsECHPublicNameWithoutReverseMapping(t *testing.T) {
++	const publicName = "Public.Example"
++	var echConfig cryptobyte.Builder
++	echConfig.AddUint16LengthPrefixed(func(list *cryptobyte.Builder) {
++		list.AddUint16(0xfe0d)
++		list.AddUint16LengthPrefixed(func(config *cryptobyte.Builder) {
++			config.AddUint8(1)
++			config.AddUint16(0x20)
++			config.AddUint16LengthPrefixed(func(key *cryptobyte.Builder) { key.AddBytes(make([]byte, 32)) })
++			config.AddUint16LengthPrefixed(func(suite *cryptobyte.Builder) {
++				suite.AddUint16(1)
++				suite.AddUint16(1)
++			})
++			config.AddUint8(0)
++			config.AddUint8LengthPrefixed(func(name *cryptobyte.Builder) { name.AddBytes([]byte(publicName)) })
++			config.AddUint16(0)
++		})
++	})
++	router, err := NewRouter(t.Context(), log.NewNOPFactory(), option.DNSOptions{})
++	require.NoError(t, err)
++	require.Nil(t, router.dnsECHPublicNames)
++	query := new(mDNS.Msg).SetQuestion("site.example.", mDNS.TypeHTTPS)
++	response := new(mDNS.Msg).SetReply(query)
++	response.Answer = []mDNS.RR{&mDNS.HTTPS{SVCB: mDNS.SVCB{
++		Hdr:      mDNS.RR_Header{Name: "site.example.", Rrtype: mDNS.TypeHTTPS, Class: mDNS.ClassINET, Ttl: 300},
++		Priority: 1,
++		Target:   ".",
++		Value:    []mDNS.SVCBKeyValue{&mDNS.SVCBECHConfig{ECH: echConfig.BytesOrPanic()}},
++	}}}
++	router.recordReverseMapping(query, response, nil)
++	require.True(t, router.IsNetProxyECHPublicName("public.example"))
++	require.True(t, router.IsNetProxyECHPublicName("PUBLIC.EXAMPLE."))
++	require.False(t, router.IsNetProxyECHPublicName("site.example"))
++	require.Empty(t, router.LookupECHPublicName("site.example"))
++
++	failed := new(mDNS.Msg).SetRcode(query, mDNS.RcodeServerFailure)
++	failed.Answer = response.Answer
++	router.netProxyECHPublicNames.Purge()
++	router.recordReverseMapping(query, failed, nil)
++	require.False(t, router.IsNetProxyECHPublicName("public.example"))
++}
+--- a/dns/router.go
++++ b/dns/router.go
+@@ -49,6 +49,7 @@
+ 	defaultDomainStrategy  C.DomainStrategy
+ 	dnsReverseMapping      *freelru.Cache[netip.Addr, string]
+ 	dnsECHPublicNames      *freelru.Cache[string, string]
++	netProxyECHPublicNames *freelru.Cache[string, struct{}]
+ 	platformInterface      adapter.PlatformInterface
+ 	legacyDNSMode          bool
+ 	rulesAccess            sync.RWMutex
+@@ -133,6 +134,7 @@
+ 	}) {
+ 		router.dnsECHPublicNames = common.Must1(freelru.New[string, string](1024, maphash.NewHasher[string]().Hash32, true))
+ 	}
++	router.netProxyECHPublicNames = common.Must1(freelru.New[string, struct{}](1024, maphash.NewHasher[string]().Hash32, true))
+ 	return router, nil
+ }
+ 
+@@ -1176,6 +1178,7 @@
+ }
+ 
+ func (r *Router) recordReverseMapping(message *mDNS.Msg, response *mDNS.Msg, transport adapter.DNSTransport) {
++	r.recordNetProxyECHPublicNames(message, response, transport)
+ 	if r.dnsECHPublicNames == nil || len(message.Question) == 0 || response == nil || response.Rcode != mDNS.RcodeSuccess {
+ 		return
+ 	}
+@@ -1665,6 +1668,9 @@
+ 	if r.dnsECHPublicNames != nil {
+ 		r.dnsECHPublicNames.Purge()
+ 	}
++	if r.netProxyECHPublicNames != nil {
++		r.netProxyECHPublicNames.Purge()
++	}
+ }
+ 
+ func (r *Router) LookupReverseMapping(ip netip.Addr) (string, bool) {
